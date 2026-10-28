@@ -16,7 +16,7 @@ const viz = window.FinControlViz;
 const pager = window.FinControlPager;
 const csrf = () => decodeURIComponent((document.cookie.match(/(?:^|; )ff_csrf=([^;]+)/) || [,''])[1]);
 
-const state = {month: monthValue(now), view: 'dashboard', reportYear: now.getFullYear(), data: null, report: null, me: null, users:[], editor: null, busy: false, pages:{dashboard:1, entries:1}, entriesPageSize:10};
+const state = {month: monthValue(now), view: 'dashboard', reportYear: now.getFullYear(), data: null, report: null, me: null, users:[], editor: null, editPerson:null, receiptEntry:null, archiveEntry:null, receiptRequestId:null, busy: false, pages:{dashboard:1, entries:1}, entriesPageSize:10};
 let dashboardRequest = 0;
 const viewTitles = {dashboard:'Visão geral', entries:'Lançamentos', recurrences:'Fixas e recorrentes', reports:'Relatórios', users:'Usuários e acesso'};
 
@@ -75,6 +75,11 @@ function updateProfile() {
 function renderAll() {
   if (!state.data) return;
   $('#selected-month').textContent = formatMonth(state.month);
+  const filter = $('#filter-person');
+  const chosen = filter.value;
+  filter.innerHTML = '<option value="all">Toda a renda e despesas</option>' +
+    (state.data.people || []).map(item => `<option value="${safe(item.id)}">Receitas de ${safe(item.name)}</option>`).join('');
+  if ([...filter.options].some(item => item.value === chosen)) filter.value = chosen;
   renderDashboard(); renderEntries(); renderRecurrences();
   if (state.reportYear === Number(state.month.slice(0,4))) renderReports(state.data);
 }
@@ -101,13 +106,29 @@ function renderDashboard() {
   $('#income-hint').textContent = `Recebido: ${money(report.received)}`;
   $('#expense-hint').textContent = `Pago: ${money(report.paid)}`;
   $('#pending-hint').textContent = `A receber: ${money(report.pending_income)} · A pagar: ${money(report.pending_expense)}`;
+  renderCouple(report);
   renderTrend(state.data.year);
   renderCategory(report.expenses_by_category || [], Number(report.expense));
   const page = pager.paginate(state.data.entries, state.pages.dashboard, 7);
   $('#dashboard-entries').innerHTML = page.total
     ? page.items.map(entryRow).join('')
-    : `<tr><td class="empty-row" colspan="6">Nenhum lançamento para este mês. Comece pelo botão "Novo lançamento".</td></tr>`;
+    : `<tr><td class="empty-row" colspan="7">Nenhum lançamento para este mês. Comece pelo botão "Novo lançamento".</td></tr>`;
   renderEntryPagination('dashboard', page);
+}
+
+function renderCouple(report) {
+  const rows = report.people || [];
+  $('#couple-breakdown').innerHTML = rows.length ? rows.map(person => `
+    <article class="couple-person-card"><div class="couple-person-heading"><span class="couple-avatar">${safe(person.name.slice(0,1).toUpperCase())}</span><div><strong>${safe(person.name)}</strong><small>Renda que entra no orçamento do casal</small></div></div>
+      <div class="couple-line"><span>Salário, freelances e outras receitas</span><strong class="income-amount">${money(person.income)}</strong></div>
+      <div class="couple-line"><span>Já recebido</span><strong>${money(person.received)}</strong></div>
+      <div class="couple-person-total"><span>A receber</span><strong>${money(person.pending_income)}</strong></div>
+    </article>`).join('') : '<p class="empty-people">Cadastre as pessoas do casal em Usuários e acesso para identificar a renda de cada um.</p>';
+  const unassignedIncome = Number(report.unassigned_income || 0);
+  const warning = $('#couple-warning');
+  const hasUnassigned = unassignedIncome !== 0;
+  warning.classList.toggle('hidden', !hasUnassigned);
+  warning.textContent = hasUnassigned ? `Há ${money(unassignedIncome)} em receitas antigas sem identificação da pessoa. Elas já estão no total do casal. Edite os lançamentos ou regras para indicar quem recebeu.` : '';
 }
 
 function renderTrend(months) {
@@ -120,24 +141,44 @@ function renderCategory(categories, total) {
 
 function categoryById(id) {return state.data?.categories.find(item => item.id === id);}
 function categoryName(id) {return categoryById(id)?.name || 'Sem categoria';}
+function personName(id) {return (state.data?.people || []).find(item => item.id === id)?.name || 'Não atribuído';}
+function attributionHtml(entry) {
+  if (entry.kind === 'income') return `<span class="allocation-person">${safe(personName(entry.income_person_id))}</span>`;
+  return '<span class="allocation-person">Conta do casal</span>';
+}
 function categoryChip(id) {
   const category = categoryById(id) || {name:'Sem categoria',kind:'expense',color:'#64748b'};
   return `<span class="category-chip">${viz.categoryIcon(category)}<span>${safe(category.name)}</span></span>`;
 }
+function receivedValue(entry) {
+  return Number(entry.received_amount ?? (entry.kind === 'income' && entry.status === 'settled' ? entry.amount : 0));
+}
+function partialIncome(entry) { return entry.kind === 'income' && receivedValue(entry) > 0 && receivedValue(entry) < Number(entry.amount); }
+function entryStatus(entry) {
+  if (entry.archived) return 'archived';
+  if (entry.skipped) return 'skipped';
+  if (partialIncome(entry)) return 'partial';
+  return entry.status;
+}
 function statusTag(entry) {
+  if (entry.archived) return `<span class="tag skipped">Excluído desde ${safe(entry.archived_from?.slice(0,7) || state.month)}</span>`;
   if (entry.skipped) return `<span class="tag skipped">Ignorado</span>`;
+  if (partialIncome(entry)) return `<span class="tag partial">Parcial · ${money(receivedValue(entry))} de ${money(entry.amount)}</span>`;
   if (entry.status === 'settled') return `<span class="tag settled">${entry.kind === 'income' ? 'Recebido' : 'Quitado'}</span>`;
   return `<span class="tag pending">${entry.kind === 'income' ? 'A receber' : 'Pendente'}</span>`;
 }
 function entryRow(entry) {
   const identifier = safe(entry.id);
   const recurring = entry.recurrence_id ? `<span class="entry-note">↻ Recorrente</span>` : '';
-  const action = entry.skipped
-    ? `<button class="action-button" data-action="restore" data-id="${identifier}">Restaurar</button>`
-    : entry.status === 'pending'
-      ? `<button class="action-button" data-action="settle" data-id="${identifier}">${entry.kind==='income'?'Receber':'Dar baixa'}</button>`
-      : `<button class="action-button quiet" data-action="unsettle" data-id="${identifier}">${entry.kind==='income'?'Desfazer':'Reabrir'}</button>`;
-  return `<tr><td><span class="entry-name">${safe(entry.description)}</span>${recurring}</td><td>${categoryChip(entry.category_id)}</td><td>${formatDate(entry.due_date)}</td><td class="amount ${entry.kind==='income'?'income-amount':''}">${entry.kind==='income'?'+':'−'} ${money(entry.amount)}</td><td>${statusTag(entry)}</td><td class="align-right"><div class="row-actions">${action}<button class="action-button quiet" data-action="edit" data-id="${identifier}">Editar</button><button class="action-button quiet" data-action="delete" data-id="${identifier}" aria-label="${entry.recurrence_id?'Restaurar ou ignorar lançamento':'Excluir lançamento'}">⋯</button></div></td></tr>`;
+  const action = entry.archived ? '<span class="entry-note">Histórico preservado</span>'
+    : entry.skipped ? `<button class="action-button" data-action="restore" data-id="${identifier}">Restaurar</button>`
+    : entry.kind === 'income'
+      ? `<button class="action-button" data-action="receipts" data-id="${identifier}">${Number(entry.remaining_amount ?? (Number(entry.amount)-receivedValue(entry)))>0?(receivedValue(entry)>0?'Receber +':'Receber'):'Histórico'}</button>${entry.status === 'settled' && !(entry.receipts||[]).some(r=>!r.voided_at) ? `<button class="action-button quiet" data-action="unsettle" data-id="${identifier}">Desfazer</button>` : ''}`
+      : entry.status === 'pending'
+        ? `<button class="action-button" data-action="settle" data-id="${identifier}">Dar baixa</button>`
+        : `<button class="action-button quiet" data-action="unsettle" data-id="${identifier}">Reabrir</button>`;
+  const management = entry.archived ? '' : `<button class="action-button quiet" data-action="edit" data-id="${identifier}">Editar</button><button class="action-button danger" data-action="archive" data-id="${identifier}" aria-label="Excluir sem apagar histórico">Excluir</button>`;
+  return `<tr><td><span class="entry-name">${safe(entry.description)}</span>${recurring}</td><td>${categoryChip(entry.category_id)}</td><td>${formatDate(entry.due_date)}</td><td class="amount ${entry.kind==='income'?'income-amount':''}">${entry.kind==='income'?'+':'−'} ${money(entry.amount)}</td><td class="allocation-cell">${attributionHtml(entry)}</td><td>${statusTag(entry)}</td><td class="align-right"><div class="row-actions">${action}${management}</div></td></tr>`;
 }
 
 function renderEntryPagination(table, page) {
@@ -168,9 +209,13 @@ function filteredEntries() {
   const term = ($('#entry-search').value || '').toLocaleLowerCase('pt-BR');
   const kind = $('#filter-kind').value;
   const status = $('#filter-status').value;
-  return (state.data?.entries || []).filter(item => {
+  const person = $('#filter-person').value;
+  const includeArchived = $('#show-archived').checked;
+  const rows = [...(state.data?.entries || []), ...(includeArchived ? (state.data?.archived_entries || []).map(item=>({...item,archived:true})) : [])];
+  return rows.filter(item => {
     if (kind !== 'all' && kind !== item.kind) return false;
-    if (status !== 'all' && status !== (item.skipped ? 'skipped' : item.status)) return false;
+    if (status !== 'all' && status !== entryStatus(item)) return false;
+    if (person !== 'all' && (item.kind !== 'income' || item.income_person_id !== person)) return false;
     const search = `${item.description} ${categoryName(item.category_id)}`.toLocaleLowerCase('pt-BR');
     return search.includes(term);
   });
@@ -182,7 +227,7 @@ function renderEntries() {
   const page = pager.paginate(entries, state.pages.entries, state.entriesPageSize);
   $('#all-entries').innerHTML = page.total
     ? page.items.map(entryRow).join('')
-    : `<tr><td class="empty-row" colspan="6">Não encontramos lançamentos com estes filtros.</td></tr>`;
+    : `<tr><td class="empty-row" colspan="7">Não encontramos lançamentos com estes filtros.</td></tr>`;
   renderEntryPagination('entries', page);
 }
 
@@ -194,20 +239,22 @@ function renderRecurrences() {
   const rowHtml = item => {
     const selected = `${state.month}-01`;
     const cancelled = item.stops_before && item.stops_before <= item.starts_on;
-    const ending = cancelled || (item.ends_on && item.ends_on < selected) || (item.stops_before && item.stops_before <= selected);
+    const archived = item.archived_from && item.archived_from <= selected;
+    const archivedScheduled = item.archived_from && item.archived_from > selected;
+    const ending = cancelled || archived || (item.ends_on && item.ends_on < selected) || (item.stops_before && item.stops_before <= selected);
     const scheduled = !ending && item.starts_on > selected;
-    const label = cancelled ? 'Cancelada' : ending ? 'Encerrada' : scheduled ? 'Programada' : 'Ativa';
-    const action = state.me.role === 'admin' ? `<button class="action-button" data-action="edit-rule" data-id="${safe(item.id)}">Editar</button>${!ending ? `<button class="action-button quiet" data-action="stop-rule" data-id="${safe(item.id)}">Encerrar</button>` : ''}` : '';
-    const end = [item.ends_on, item.stops_before ? addMonths(item.stops_before.slice(0,7),-1)+'-01' : null].filter(Boolean).sort()[0];
+    const label = archived ? 'Excluída' : archivedScheduled ? 'Exclusão agendada' : cancelled ? 'Cancelada' : ending ? 'Encerrada' : scheduled ? 'Programada' : 'Ativa';
+    const action = state.me.role === 'admin' ? `<button class="action-button" data-action="edit-rule" data-id="${safe(item.id)}">Editar</button>${!ending && !item.archived_from ? `<button class="action-button quiet" data-action="stop-rule" data-id="${safe(item.id)}">Encerrar</button><button class="action-button danger" data-action="archive-rule" data-id="${safe(item.id)}">Excluir</button>` : ''}` : '';
+    const end = [item.ends_on, item.stops_before ? addMonths(item.stops_before.slice(0,7),-1)+'-01' : null, item.archived_from ? addMonths(item.archived_from.slice(0,7),-1)+'-01' : null].filter(Boolean).sort()[0];
     const window = cancelled ? 'Cancelada antes do início' : `${safe(item.starts_on.slice(0,7))} ${end?'→ '+safe(end.slice(0,7)):'→ contínua'}`;
-    return `<tr><td><span class="entry-name">${safe(item.description)}</span><span class="entry-note">${item.kind==='income'?'Receita fixa':'Despesa fixa'}</span></td><td>${categoryChip(item.category_id)}</td><td class="amount ${item.kind==='income'?'income-amount':''}">${money(item.amount)}</td><td>Dia ${item.due_day}</td><td><span class="recurrence-status ${ending?'ended':''}">${label}</span><span class="entry-note">${window}</span></td><td class="align-right"><div class="row-actions">${action}</div></td></tr>`;
+    return `<tr><td><span class="entry-name">${safe(item.description)}</span><span class="entry-note">${item.kind==='income'?'Receita fixa':'Despesa fixa'}</span></td><td>${categoryChip(item.category_id)}</td><td class="amount ${item.kind==='income'?'income-amount':''}">${money(item.amount)}</td><td class="allocation-cell">${attributionHtml(item)}</td><td>Dia ${item.due_day}</td><td><span class="recurrence-status ${ending?'ended':''}">${label}</span><span class="entry-note">${window}</span></td><td class="align-right"><div class="row-actions">${action}</div></td></tr>`;
   };
   for (const kind of ['income','expense']) {
     const selectedRows = rows.filter(item => item.kind === kind);
     $(`#recurrence-${kind}-count`).textContent = `${selectedRows.length} regra${selectedRows.length === 1 ? '' : 's'}`;
     $(`#recurrence-${kind}-table`).innerHTML = selectedRows.length
       ? selectedRows.map(rowHtml).join('')
-      : `<tr><td class="empty-row" colspan="6">Nenhuma ${kind === 'income' ? 'receita' : 'despesa'} fixa cadastrada para este ano.</td></tr>`;
+      : `<tr><td class="empty-row" colspan="7">Nenhuma ${kind === 'income' ? 'receita' : 'despesa'} fixa cadastrada para este ano.</td></tr>`;
   }
 }
 
@@ -226,6 +273,15 @@ function renderReports(source) {
   $('#annual-expense').textContent = money(sum('expense'));
   $('#annual-balance').textContent = money(sum('balance'));
   $('#yearly-table').innerHTML = source.year.map(row => `<tr><td class="entry-name">${safe(formatMonth(row.month))}</td><td class="income-amount amount">${money(row.income)}</td><td class="amount">${money(row.expense)}</td><td class="amount">${money(row.balance)}</td><td>${money(row.realized_balance)}</td></tr>`).join('');
+  const people = source.people || [];
+  $('#yearly-people-table').innerHTML = people.map(person => {
+    const totals = source.year.reduce((sum, month) => {
+      const row = (month.people || []).find(item => item.id === person.id);
+      for (const field of ['income','received','pending_income']) sum[field] += Number(row?.[field] || 0);
+      return sum;
+    },{income:0, received:0, pending_income:0});
+    return `<tr><td class="entry-name">${safe(person.name)}</td><td class="income-amount amount">${money(totals.income)}</td><td class="amount">${money(totals.received)}</td><td class="amount">${money(totals.pending_income)}</td></tr>`;
+  }).join('') || '<tr><td class="empty-row" colspan="4">Nenhuma pessoa cadastrada.</td></tr>';
 }
 
 function showModal(dialog) {dialog.showModal();}
@@ -237,6 +293,40 @@ function updateCategorySelect(chosen) {
   const rows = state.data.categories.filter(item => item.kind === kind);
   $('#f-category').innerHTML = rows.map(row => `<option value="${safe(row.id)}">${safe(row.name)}</option>`).join('');
   if (chosen && rows.some(item => item.id === chosen)) $('#f-category').value = chosen;
+}
+
+function populatePeopleSelect(element, value) {
+  const people = (state.data?.people || []).filter(person => person.active);
+  element.innerHTML = '<option value="">Selecione uma pessoa</option>' +
+    people.map(person => `<option value="${safe(person.id)}">${safe(person.name)}</option>`).join('');
+  if (value && people.some(person => person.id === value)) element.value = value;
+}
+
+function updatePersonFields(item=null) {
+  const income = $('#f-kind').value === 'income';
+  $('#f-income-person-fields').classList.toggle('hidden', !income);
+  $('#f-shared-expense-note').classList.toggle('hidden', income);
+  const people = (state.data?.people || []).filter(person => person.active);
+  populatePeopleSelect($('#f-income-person'), item?.income_person_id || (people.length === 1 ? people[0].id : null));
+}
+
+function previousExpenseMetadata(item, totalAmount) {
+  // Preserve historical v1.7 allocation metadata without continuing to apply
+  // it to the shared household budget or asking the user to split new bills.
+  if (!item?.expense_person_a_id) return {expense_person_a_id:null,expense_person_b_id:null,expense_person_a_amount:null};
+  const first = item.expense_person_a_id;
+  const second = item.expense_person_b_id || null;
+  const oldAmount = Number(item.amount);
+  const newAmount = Number(totalAmount);
+  let part = Number(item.expense_person_a_amount);
+  if (!second) part = newAmount;
+  else if (newAmount !== oldAmount && oldAmount > 0) {
+    const cents = Math.round(newAmount * 100);
+    if (cents < 2) throw new Error('Essa conta antiga tem uma divisão salva. Informe pelo menos R$ 0,02 ou contate o administrador.');
+    const priorRatio = part / oldAmount;
+    part = Math.max(1,Math.min(cents-1,Math.round(cents*priorRatio))) / 100;
+  }
+  return {expense_person_a_id:first,expense_person_b_id:second,expense_person_a_amount:part.toFixed(2)};
 }
 
 function updateSettlementFields() {
@@ -276,11 +366,15 @@ function openEditor(mode='entry', item=null) {
   $('#new-category').classList.toggle('hidden', state.me?.role !== 'admin' || recurringSaved);
   $('#skip-occurrence').textContent = item?.skipped ? 'Reativar neste mês' : 'Ignorar neste mês';
   $('#f-kind').disabled = !!item && mode !== 'recurrence';
+  const recordedReceipts = (item?.receipts || []).some(receipt => !receipt.voided_at);
+  $('#f-status').disabled = recordedReceipts;
+  $('#f-settled-at').disabled = recordedReceipts;
   $('#f-category').disabled = recurringSaved;
   $('#f-month').disabled = recurringSaved;
   $('#f-kind').value = item?.kind || 'expense';
   updateCategorySelect(item?.category_id);
   $('#f-amount').value = item ? Number(item.amount) : '';
+  updatePersonFields(item);
   $('#f-description').value = item?.description || '';
   $('#f-note').value = item?.note || '';
   $('#f-month').value = item?.competence?.slice(0,7) || state.month;
@@ -288,6 +382,8 @@ function openEditor(mode='entry', item=null) {
   $('#f-status').value = item?.status || 'pending';
   $('#f-settled-at').value = item?.settled_at || '';
   updateSettlementFields();
+  if (recordedReceipts) $('#f-settled-at').disabled = true;
+  if (recordedReceipts) $('#form-help').textContent = 'Esta receita possui recebimentos registrados. O status é automático; use Recebimentos para registrar ou estornar parcelas. Se alterar o valor total, ele não pode ficar abaixo do já recebido.';
   $('#f-due-day').value = item?.due_day || 10;
   $('#f-starts-on').value = mode === 'revise'
     ? [state.month, addMonths(item.starts_on.slice(0,7),1)].sort().reverse()[0]
@@ -309,6 +405,16 @@ function formPayload() {
   };
   if (!shared.description || !shared.amount || !shared.category_id) throw new Error('Preencha a descrição, o valor e a categoria.');
   if (Number(shared.amount) <= 0) throw new Error('O valor deve ser maior que zero.');
+  const people = (state.data?.people || []).filter(person => person.active);
+  const assignment = {income_person_id:null,expense_person_a_id:null,
+    expense_person_b_id:null,expense_person_a_amount:null};
+  if (shared.kind === 'income') {
+    assignment.income_person_id = $('#f-income-person').value || null;
+    if (people.length && !assignment.income_person_id) throw new Error('Selecione quem receberá essa receita.');
+  } else {
+    Object.assign(assignment, previousExpenseMetadata(state.editor.item, shared.amount));
+  }
+  Object.assign(shared, assignment);
   if (mode === 'edit-recurrence') return {...shared, due_day:Number($('#f-due-day').value)};
   if (mode === 'recurrence') return {...shared, due_day:Number($('#f-due-day').value), starts_on:$('#f-starts-on').value+'-01', ends_on:$('#f-ends-on').value ? $('#f-ends-on').value+'-01' : null};
   if (mode === 'revise') return {...shared, due_day:Number($('#f-due-day').value), month:$('#f-starts-on').value+'-01'};
@@ -344,10 +450,119 @@ function asEntryPayload(item, overrides={}) {
   const body = {
     description:item.description, kind:item.kind, category_id:item.category_id,
     amount:String(item.amount), competence:item.competence, due_date:item.due_date,
-    status:item.status, settled_at:item.settled_at || null, note:item.note || '', ...overrides,
+    status:item.status, settled_at:item.settled_at || null, note:item.note || '',
+    income_person_id:item.income_person_id || null,
+    expense_person_a_id:item.expense_person_a_id || null,
+    expense_person_b_id:item.expense_person_b_id || null,
+    expense_person_a_amount:item.expense_person_a_amount ?? null, ...overrides,
   };
   if (item.recurrence_id) {body.recurrence_id=item.recurrence_id;body.skipped=Boolean(overrides.skipped ?? item.skipped);}
   return body;
+}
+
+function openReceiptDialog(item) {
+  if (item.skipped || item.kind !== 'income') return;
+  state.receiptEntry = item;
+  state.receiptRequestId = crypto.randomUUID();
+  $('#receipt-form').reset();
+  $('#receipt-alert').classList.add('hidden');
+  $('#receipt-description').textContent = `${item.description} · ${personName(item.income_person_id)} · competência ${formatMonth(item.competence.slice(0,7))}`;
+  const received = receivedValue(item);
+  const remaining = Math.max(0,Math.round((Number(item.amount)-received)*100)/100);
+  $('#receipt-summary').innerHTML = `<div><small>Previsto</small><strong>${money(item.amount)}</strong></div><div><small>Recebido</small><strong class="income-amount">${money(received)}</strong></div><div><small>Falta receber</small><strong>${money(remaining)}</strong></div>`;
+  const rows = item.receipts || [];
+  $('#receipt-history').innerHTML = rows.length ? `<h3 class="receipt-subtitle">Histórico de entradas</h3>${rows.map(receipt => `<div class="receipt-history-row"><div><strong>${money(receipt.amount)}</strong><small>${formatDate(receipt.received_on)}${receipt.note?' · '+safe(receipt.note):''}${receipt.voided_at?' · Estornado':''}</small></div>${receipt.voided_at?'<span class="tag skipped">Estornado</span>':`<button class="action-button danger" type="button" data-action="void-receipt" data-id="${safe(receipt.id)}">Estornar</button>`}</div>`).join('')}` : '<p class="form-help">Nenhum recebimento parcial lançado até agora.</p>';
+  const canRecord = remaining > 0 && !(item.status === 'settled' && received === Number(item.amount) && !rows.some(receipt => !receipt.voided_at));
+  $('#receipt-new-fields').classList.toggle('hidden', !canRecord);
+  $('#save-receipt').classList.toggle('hidden', !canRecord);
+  $('#r-amount').value = canRecord ? remaining.toFixed(2) : '';
+  $('#r-amount').max = remaining.toFixed(2);
+  $('#r-date').value = localToday();
+  if (item.status === 'settled' && rows.length === 0) $('#receipt-history').innerHTML = '<p class="form-help">Recebimento integral salvo na versão anterior. Use Desfazer no lançamento caso precise substituir por parcelas.</p>';
+  showModal($('#receipt-dialog'));
+  if (canRecord) $('#r-amount').focus();
+}
+
+async function submitReceipt(event) {
+  event.preventDefault();
+  if (state.busy || !state.receiptEntry) return;
+  const item = state.receiptEntry;
+  const amount = $('#r-amount').value;
+  const receivedOn = $('#r-date').value;
+  const notice = $('#receipt-alert');
+  notice.classList.add('hidden');
+  try {
+    if (!receivedOn || !(Number(amount) > 0)) throw new Error('Informe uma data e um valor válido.');
+    state.busy = true;
+    $('#save-receipt').disabled = true;
+    let entryId = item.id;
+    if (item.virtual) {
+      const saved = await persistEntry(item,{status:'pending',settled_at:null,skipped:false});
+      entryId = saved.id;
+    }
+    await api('/api/income/receipts','POST',{
+      entry_id:entryId,amount,received_on:receivedOn,note:$('#r-note').value.trim(),
+      request_id:state.receiptRequestId,
+    });
+    $('#receipt-dialog').close();state.receiptEntry=null;
+    toast('Recebimento registrado sem duplicar a receita.');
+    await loadDashboard();
+  } catch (error) {notice.textContent=error.message;notice.classList.remove('hidden');}
+  finally {state.busy=false;$('#save-receipt').disabled=false;}
+}
+
+async function voidReceipt(id) {
+  if (state.busy || !confirm('Estornar este recebimento? Ele ficará no histórico como estornado, sem contar no total recebido.')) return;
+  try {
+    state.busy = true;
+    await api(`/api/income/receipts/${encodeURIComponent(id)}/void`,'POST',{});
+    $('#receipt-dialog').close();state.receiptEntry=null;
+    toast('Recebimento estornado com registro de auditoria.');
+    await loadDashboard();
+  } catch(error) {$('#receipt-alert').textContent=error.message;$('#receipt-alert').classList.remove('hidden');}
+  finally {state.busy=false;}
+}
+
+function openArchiveDialog(item, recurrence=false) {
+  state.archiveEntry = {item,recurrence};
+  $('#archive-form').reset();
+  $('#archive-alert').classList.add('hidden');
+  const minimum = monthValue(new Date());
+  $('#a-month').min = minimum;
+  $('#a-month').value = [minimum,state.month].sort().reverse()[0];
+  $('#archive-title').textContent = `Excluir ${item.kind==='income'?'receita':'despesa'}`;
+  $('#archive-description').textContent = `${item.description} · ${money(item.amount)}. Exclusão sem apagar o histórico financeiro.`;
+  const hasChoice = Boolean(item.recurrence_id && state.me?.role === 'admin' && !recurrence);
+  $('#archive-scope-field').classList.toggle('hidden', !(hasChoice || recurrence));
+  $('#a-scope').value = recurrence ? 'rule' : hasChoice ? 'rule' : 'month';
+  $('#a-scope').disabled = recurrence;
+  showModal($('#archive-dialog'));
+}
+
+async function submitArchive(event) {
+  event.preventDefault();
+  if (!state.archiveEntry || state.busy) return;
+  const {item,recurrence} = state.archiveEntry;
+  const month = $('#a-month').value;
+  const scope = $('#a-scope').value;
+  const notice = $('#archive-alert');notice.classList.add('hidden');
+  try {
+    if (!month || month < monthValue(new Date())) throw new Error('Selecione o mês atual ou um mês futuro.');
+    state.busy = true;
+    $('#save-archive').disabled = true;
+    if (recurrence || (item.recurrence_id && scope === 'rule')) {
+      await api(`/api/recurrences/${encodeURIComponent(recurrence?item.id:item.recurrence_id)}/archive`,'POST',{month:month+'-01'});
+    } else if (item.recurrence_id) {
+      if (month !== item.competence.slice(0,7)) throw new Error('Para ignorar apenas uma competência, selecione o mês do lançamento.');
+      await persistEntry(item,{skipped:true,status:'pending',settled_at:null});
+    } else {
+      await api(`/api/entries/${encodeURIComponent(item.id)}/archive`,'POST',{month:month+'-01'});
+    }
+    $('#archive-dialog').close();state.archiveEntry=null;
+    toast('Exclusão lógica registrada. Meses anteriores preservados.');
+    await loadDashboard();
+  } catch(error) {notice.textContent=error.message;notice.classList.remove('hidden');}
+  finally {state.busy=false;$('#save-archive').disabled=false;}
 }
 
 async function persistEntry(item, overrides) {
@@ -357,22 +572,14 @@ async function persistEntry(item, overrides) {
 }
 
 async function actionEntry(action, id) {
-  const item = state.data.entries.find(row => row.id === id);
+  const item = [...state.data.entries,...(state.data.archived_entries || [])].find(row => row.id === id);
   if (!item) return;
   if (action === 'edit') {openEditor('entry', item);return;}
+  if (action === 'receipts') {openReceiptDialog(item);return;}
+  if (action === 'archive') {openArchiveDialog(item);return;}
   try {
     if (action === 'settle') await persistEntry(item,{status:'settled',settled_at:localToday(),skipped:false});
     else if (action === 'unsettle' || action === 'restore') await persistEntry(item,{status:'pending',settled_at:null,skipped:false});
-    else if (action === 'delete') {
-      if (item.recurrence_id && item.virtual) {
-        if (!confirm(`Ignorar "${item.description}" apenas em ${formatMonth(state.month)}?`)) return;
-        await persistEntry(item,{skipped:true,status:'pending',settled_at:null});
-      } else {
-        const message = item.recurrence_id ? 'Remover o ajuste deste mês e restaurar o valor da recorrência?' : `Excluir o lançamento "${item.description}"?`;
-        if (!confirm(message)) return;
-        await api(`/api/entries/${encodeURIComponent(item.id)}`,'DELETE');
-      }
-    }
     toast('Lançamento atualizado.');
     await loadDashboard();
   } catch (error) {toast(error.message,true);}
@@ -388,8 +595,44 @@ async function stopRule(item) {
 }
 
 async function loadUsers() {
-  try {state.users = await api('/api/users');renderUsers();}
+  try {
+    const [users, people] = await Promise.all([api('/api/users'),api('/api/people')]);
+    state.users = users;
+    if (state.data) state.data.people = people;
+    renderUsers();renderPeopleAdmin();
+  }
   catch(error){toast(error.message,true);}
+}
+
+function renderPeopleAdmin() {
+  const people = state.data?.people || [];
+  $('#people-admin-list').innerHTML = people.length ? people.map(person => `
+    <div class="people-admin-row"><div class="couple-person-heading"><span class="couple-avatar">${safe(person.name.slice(0,1).toUpperCase())}</span><div><strong>${safe(person.name)}</strong><small>Pessoa cadastrada no financeiro</small></div></div><button class="action-button" data-action="person-rename" data-id="${safe(person.id)}">Renomear</button></div>`).join('') : '<p class="empty-people">Ainda não há pessoas. Cadastre você e sua esposa para começar.</p>';
+}
+
+function openPersonDialog(person=null) {
+  state.editPerson = person;
+  $('#person-title').textContent = person ? 'Renomear pessoa' : 'Cadastrar pessoa';
+  $('#person-alert').classList.add('hidden');
+  $('#person-form').reset();
+  $('#p-name').value = person?.name || '';
+  showModal($('#person-dialog'));
+  $('#p-name').focus();
+}
+
+async function submitPerson(event) {
+  event.preventDefault();
+  const notice = $('#person-alert');notice.classList.add('hidden');
+  const person = state.editPerson;
+  try {
+    const name = $('#p-name').value.trim();
+    if (name.length < 2) throw new Error('Informe um nome com pelo menos dois caracteres.');
+    if (person) await api(`/api/people/${encodeURIComponent(person.id)}`,'PATCH',{name});
+    else await api('/api/people','POST',{name});
+    $('#person-dialog').close();state.editPerson=null;
+    toast('Pessoa salva no financeiro.');
+    await loadDashboard();await loadUsers();
+  } catch(error) {notice.textContent=error.message;notice.classList.remove('hidden');}
 }
 
 function renderUsers() {
@@ -404,7 +647,13 @@ async function handleAction(event) {
   const target = event.target.closest('[data-action]');
   if (!target) return;
   const {action,id} = target.dataset;
-  if (['edit','settle','unsettle','restore','delete'].includes(action)) return actionEntry(action,id);
+  if (['edit','settle','unsettle','restore','archive','receipts'].includes(action)) return actionEntry(action,id);
+  if (action === 'void-receipt') return voidReceipt(id);
+  if (action === 'archive-rule') {
+    const rule = state.data.recurrences.find(row => row.id === id);
+    if (rule && state.me?.role === 'admin') openArchiveDialog(rule,true);
+    return;
+  }
   if (action === 'edit-rule' || action === 'stop-rule') {
     const item = state.data.recurrences.find(row => row.id === id);
     if (item) {if(action==='edit-rule')openEditor('edit-recurrence',item);else stopRule(item);}
@@ -413,6 +662,10 @@ async function handleAction(event) {
     const user = state.users.find(row => row.id===id);
     if (!user || !confirm(`${user.active?'Desativar':'Reativar'} acesso de ${user.full_name}?`))return;
     try{await api(`/api/users/${encodeURIComponent(id)}`,'PATCH',{active:!user.active});toast('Permissão atualizada.');loadUsers();}catch(error){toast(error.message,true);}
+  }
+  if (action === 'person-rename') {
+    const person = (state.data?.people || []).find(item => item.id === id);
+    if (person) openPersonDialog(person);
   }
 }
 
@@ -470,6 +723,8 @@ function installEvents() {
   $('#entry-search').addEventListener('input',resetEntryFilter);
   $('#filter-kind').addEventListener('change',resetEntryFilter);
   $('#filter-status').addEventListener('change',resetEntryFilter);
+  $('#filter-person').addEventListener('change',resetEntryFilter);
+  $('#show-archived').addEventListener('change',resetEntryFilter);
   $('#entries-pagination').addEventListener('change', event => {
     if (event.target.id !== 'entries-page-size') return;
     const size = Number(event.target.value);
@@ -484,7 +739,7 @@ function installEvents() {
   $('#editor-form').addEventListener('submit',submitEditor);
   $('#close-editor').addEventListener('click',closeModal);
   $('#cancel-editor').addEventListener('click',closeModal);
-  $('#f-kind').addEventListener('change',()=>{updateCategorySelect();updateSettlementFields();});
+  $('#f-kind').addEventListener('change',()=>{updateCategorySelect();updateSettlementFields();updatePersonFields();});
   $('#new-category').addEventListener('click',async()=>{
     const kind=$('#f-kind').value;
     const name=prompt(`Nome da nova categoria de ${kind==='income'?'receita':'despesa'}:`);
@@ -505,6 +760,20 @@ function installEvents() {
   });
   $('#invite-button').addEventListener('click',()=>{$('#invite-form').reset();$('#invite-alert').classList.add('hidden');showModal($('#invite-dialog'));});
   $('#invite-form').addEventListener('submit',submitInvite);
+  $('#add-person').addEventListener('click',()=>openPersonDialog());
+  $('#person-form').addEventListener('submit',submitPerson);
+  $('#receipt-form').addEventListener('submit',submitReceipt);
+  $('#close-receipt').addEventListener('click',()=>$('#receipt-dialog').close());
+  $('#cancel-receipt').addEventListener('click',()=>$('#receipt-dialog').close());
+  $('#receipt-form').addEventListener('input',()=>{state.receiptRequestId=crypto.randomUUID();});
+  $('#archive-form').addEventListener('submit',submitArchive);
+  $('#close-archive').addEventListener('click',()=>$('#archive-dialog').close());
+  $('#cancel-archive').addEventListener('click',()=>$('#archive-dialog').close());
+  $('#a-scope').addEventListener('change',()=>{
+    if ($('#a-scope').value==='month' && state.archiveEntry?.item.competence) $('#a-month').value=state.archiveEntry.item.competence.slice(0,7);
+  });
+  $('#close-person').addEventListener('click',()=>$('#person-dialog').close());
+  $('#cancel-person').addEventListener('click',()=>$('#person-dialog').close());
   $('#close-invite').addEventListener('click',()=>$('#invite-dialog').close());
   $('#cancel-invite').addEventListener('click',()=>$('#invite-dialog').close());
   $('#logout').addEventListener('click',async()=>{

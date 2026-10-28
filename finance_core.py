@@ -50,18 +50,54 @@ def recurrence_active(rule: dict, month: date) -> bool:
     start = date.fromisoformat(rule["starts_on"])
     end = date.fromisoformat(rule["ends_on"]) if rule.get("ends_on") else None
     stop = date.fromisoformat(rule["stops_before"]) if rule.get("stops_before") else None
-    return start <= month and (end is None or month <= end) and (stop is None or month < stop)
+    archived = date.fromisoformat(rule["archived_from"]) if rule.get("archived_from") else None
+    return (start <= month and (end is None or month <= end)
+            and (stop is None or month < stop) and (archived is None or month < archived))
 
 
-def merge_month_entries(month: date, saved: list[dict], rules: list[dict]) -> list[dict]:
+def income_received_amount(entry: dict) -> Decimal:
+    """Use recorded partial receipts; retain full settlement for legacy income."""
+    if entry["kind"] != "income":
+        return Decimal("0.00")
+    if "received_amount" in entry:
+        return Decimal(str(entry["received_amount"]))
+    return amount_decimal(entry["amount"]) if entry["status"] == "settled" else Decimal("0.00")
+
+
+def entry_archived(entry: dict, month: date, rule: dict | None = None) -> bool:
+    def reached(record: dict | None) -> bool:
+        return bool(record and record.get("archived_from")
+                    and date.fromisoformat(record["archived_from"]) <= month)
+    return reached(entry) or reached(rule)
+
+
+def merge_month_entries(month: date, saved: list[dict], rules: list[dict],
+                        receipts_by_entry: dict[str, list[dict]] | None = None) -> list[dict]:
     """Project recurrence occurrences without writing on reads.
 
     Saved occurrences replace the projection for their specific month.
     Standalone entries are unaffected. A skipped occurrence remains visible
     as a crossed-out item but is omitted from totals.
     """
-    # Persisted settlement status always wins, for both expenses and income.
-    merged = [dict(item, virtual=False) for item in saved]
+    by_rule = {str(rule["id"]): rule for rule in rules}
+    # A saved occurrence still suppresses its projection after being archived.
+    # Historical months before the effective date retain their original values.
+    merged = []
+    for item in saved:
+        rule = by_rule.get(str(item.get("recurrence_id")))
+        if entry_archived(item, month, rule):
+            continue
+        record = dict(item, virtual=False)
+        if record["kind"] == "income":
+            history = (receipts_by_entry or {}).get(str(record["id"]), [])
+            total = sum((amount_decimal(r["amount"]) for r in history if not r.get("voided_at")),
+                        Decimal("0.00"))
+            if not history and record["status"] == "settled":
+                total = amount_decimal(record["amount"])  # pre-v1.9 paid records
+            record["receipts"] = history
+            record["received_amount"] = str(total)
+            record["remaining_amount"] = str(max(Decimal("0.00"), amount_decimal(record["amount"]) - total))
+        merged.append(record)
     overrides = {str(item["recurrence_id"]) for item in saved if item.get("recurrence_id")}
     for rule in rules:
         rule_id = str(rule["id"])
@@ -77,7 +113,14 @@ def merge_month_entries(month: date, saved: list[dict], rules: list[dict]) -> li
             "due_date": due_date(month, int(rule["due_day"])).isoformat(),
             "status": "pending", "settled_at": None,
             "note": rule.get("note", ""), "recurrence_id": rule_id,
+            "income_person_id": rule.get("income_person_id"),
+            "expense_person_a_id": rule.get("expense_person_a_id"),
+            "expense_person_b_id": rule.get("expense_person_b_id"),
+            "expense_person_a_amount": rule.get("expense_person_a_amount"),
             "skipped": False, "virtual": True,
+            "received_amount": "0.00" if rule["kind"] == "income" else None,
+            "remaining_amount": str(amount_decimal(rule["amount"])) if rule["kind"] == "income" else None,
+            "receipts": [],
         })
     merged.sort(key=lambda item: (item["due_date"], item["description"].lower(), str(item["id"])))
     return merged
@@ -97,13 +140,14 @@ def summarize(entries: list[dict], categories: list[dict] | None = None) -> dict
         amount = amount_decimal(entry["amount"])
         kind = entry["kind"]
         results[kind] += amount
-        if entry["status"] == "settled":
-            if kind == "income":
-                results["received"] += amount
-            else:
-                results["paid"] += amount
+        if kind == "income":
+            received = income_received_amount(entry)
+            results["received"] += received
+            results["pending_income"] += amount - received
+        elif entry["status"] == "settled":
+            results["paid"] += amount
         else:
-            results["pending_income" if kind == "income" else "pending_expense"] += amount
+            results["pending_expense"] += amount
         bucket = income_by_category if kind == "income" else expense_by_category
         category = str(entry["category_id"])
         bucket[category] = bucket.get(category, zero) + amount
@@ -124,8 +168,44 @@ def summarize(entries: list[dict], categories: list[dict] | None = None) -> dict
         "expenses_by_category": items(expense_by_category),
         "income_by_category": items(income_by_category),
         "count": sum(not x.get("skipped", False) for x in entries),
-        "pending_count": sum(x["status"] == "pending" and not x.get("skipped", False)
-                             for x in entries),
+        "pending_count": sum(not x.get("skipped", False) and (
+            (x["kind"] == "income" and income_received_amount(x) < amount_decimal(x["amount"]))
+            or (x["kind"] == "expense" and x["status"] == "pending")) for x in entries),
+    }
+
+
+def summarize_people(entries: list[dict], people: list[dict]) -> dict:
+    """Attribute income to its earner; expenses belong to the shared pool.
+
+    A salary or freelance is tagged with a person, but family bills are paid
+    from the combined income, regardless of previous optional split metadata.
+    """
+    zero = Decimal("0.00")
+    totals = {str(p["id"]): {
+        "id": str(p["id"]), "name": p["name"],
+        "income": zero, "received": zero, "pending_income": zero,
+    } for p in people}
+    missing_income = zero
+    for entry in entries:
+        if entry.get("skipped") or entry["kind"] != "income":
+            continue
+        amount = amount_decimal(entry["amount"])
+        person = totals.get(str(entry.get("income_person_id")))
+        if person is None:
+            missing_income += amount
+        else:
+            person["income"] += amount
+            received = income_received_amount(entry)
+            person["received"] += received
+            person["pending_income"] += amount - received
+
+    rows = []
+    for item in totals.values():
+        rows.append({key: str(value) if isinstance(value, Decimal) else value
+                     for key, value in item.items()})
+    return {
+        "people": rows,
+        "unassigned_income": str(missing_income),
     }
 
 

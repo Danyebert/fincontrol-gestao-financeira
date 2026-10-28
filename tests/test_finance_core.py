@@ -3,7 +3,72 @@ from decimal import Decimal
 
 import pytest
 
-from finance_core import amount_decimal, due_date, merge_month_entries, month_start, recurrence_active, summarize
+from finance_core import amount_decimal, due_date, merge_month_entries, month_start, recurrence_active, summarize, summarize_people
+
+
+PERSON_A = "00000000-0000-0000-0000-000000000031"
+PERSON_B = "00000000-0000-0000-0000-000000000032"
+PEOPLE = [{"id":PERSON_A,"name":"Danyebert"},{"id":PERSON_B,"name":"Esposa"}]
+
+
+def test_income_2000_plus_3000_pays_all_family_bills_as_one_cash_pool():
+    month = [
+        {"kind":"income","income_person_id":PERSON_A,"amount":"2000.00","status":"settled"},
+        {"kind":"income","income_person_id":PERSON_B,"amount":"3000.00","status":"settled"},
+        {"kind":"expense","amount":"1460.00","status":"pending"},
+        {"kind":"expense","amount":"2540.00","status":"settled"},
+    ]
+    joint = summarize([dict(row,category_id="test") for row in month])
+    origins = summarize_people(month, PEOPLE)
+    assert joint["income"] == "5000.00"
+    assert joint["expense"] == "4000.00"
+    assert joint["balance"] == "1000.00"
+    assert [x["income"] for x in origins["people"]] == ["2000.00", "3000.00"]
+    assert "expense" not in origins["people"][0]
+
+
+def test_couple_budget_pools_both_incomes_and_pays_whole_apartment_once():
+    rows = [
+        {"kind":"income","income_person_id":PERSON_A,"amount":"3200.00","status":"settled","skipped":False},
+        {"kind":"income","income_person_id":PERSON_B,"amount":"2700.00","status":"pending","skipped":False},
+        {"kind":"income","income_person_id":PERSON_B,"amount":"400.00","status":"settled","skipped":False},
+        {"kind":"expense","amount":"1460.00","status":"pending","skipped":False,
+         "expense_person_a_id":PERSON_A,"expense_person_b_id":PERSON_B,"expense_person_a_amount":"730.00"},
+    ]
+    origin = summarize_people(rows, PEOPLE)
+    combined = summarize([dict(row,category_id="test") for row in rows])
+    assert origin["people"][0]["income"] == "3200.00"
+    assert origin["people"][1]["income"] == "3100.00"
+    assert origin["people"][1]["received"] == "400.00"
+    assert combined["income"] == "6300.00"
+    assert combined["expense"] == "1460.00"
+    assert combined["balance"] == "4840.00"
+    assert "expense" not in origin["people"][0]
+
+
+def test_old_transactions_remain_visible_but_unassigned_until_edited():
+    rows = [
+        {"kind":"income","amount":"120.00","status":"settled","skipped":False},
+        {"kind":"expense","amount":"85.00","status":"settled","skipped":False},
+    ]
+    report = summarize_people(rows, PEOPLE)
+    assert report["unassigned_income"] == "120.00"
+    assert "unassigned_expense" not in report
+    assert summarize([dict(row,category_id="test") for row in rows])["expense"] == "85.00"
+    assert all(row["income"] == "0.00" for row in report["people"])
+
+
+def test_previous_split_metadata_does_not_affect_shared_budget():
+    rule = dict(RULE,amount="1460.00",expense_person_a_id=PERSON_A,
+                expense_person_b_id=PERSON_B,expense_person_a_amount="730.00")
+    virtual = merge_month_entries(date(2026,11,1),[],[rule])[0]
+    result = summarize_people([virtual],PEOPLE)
+    assert [row["income"] for row in result["people"]] == ["0.00","0.00"]
+    assert summarize([virtual])["expense"] == "1460.00"
+    single = dict(virtual,expense_person_b_id=None,expense_person_a_amount="1460.00",status="settled")
+    result = summarize_people([single],PEOPLE)
+    assert [row["income"] for row in result["people"]] == ["0.00","0.00"]
+    assert summarize([single])["paid"] == "1460.00"
 
 
 RULE = {
@@ -177,6 +242,62 @@ def test_summary_sums_cents_exactly_and_tracks_settlement():
     assert results["balance"] == "5000.20"
     assert results["realized_balance"] == "5000.30"
     assert results["pending_count"] == 1
+
+
+def test_partial_freelance_receipts_count_once_in_couple_budget():
+    freelance = {"id":"freelance","description":"Site","kind":"income", "amount":"1500.00",
+                 "category_id":"freelance", "income_person_id":PERSON_A,
+                 "competence":"2026-10-01","due_date":"2026-10-31",
+                 "status":"pending","settled_at":None,"skipped":False}
+    history = {"freelance":[
+        {"amount":"400.00","received_on":"2026-10-05","voided_at":None},
+        {"amount":"600.00","received_on":"2026-10-15","voided_at":None},
+    ]}
+    entries = merge_month_entries(date(2026, 10, 1), [freelance], [], history)
+    report = summarize(entries)
+    person = summarize_people(entries, PEOPLE)["people"][0]
+    assert entries[0]["received_amount"] == "1000.00"
+    assert entries[0]["remaining_amount"] == "500.00"
+    assert report["income"] == "1500.00"  # no second revenue row
+    assert report["received"] == "1000.00"
+    assert report["pending_income"] == "500.00"
+    assert report["pending_count"] == 1
+    assert person["received"] == "1000.00" and person["pending_income"] == "500.00"
+    history["freelance"].append({"amount":"500.00","received_on":"2026-10-28","voided_at":None})
+    paid = merge_month_entries(date(2026, 10, 1), [dict(freelance,status="settled")], [], history)
+    assert summarize(paid)["received"] == "1500.00"
+    assert summarize(paid)["pending_count"] == 0
+    history["freelance"][1]["voided_at"] = "2026-10-29T12:00:00Z"
+    reversed_entry = merge_month_entries(date(2026, 10, 1),
+                                         [dict(freelance,status="pending")], [], history)
+    assert summarize(reversed_entry)["received"] == "900.00"
+    assert summarize(reversed_entry)["pending_income"] == "600.00"
+
+
+def test_archiving_recurring_income_changes_only_months_from_cutoff():
+    rule = dict(RULE,kind="income",category_id="salary",amount="2000.00",
+                archived_from="2026-11-01")
+    october = merge_month_entries(date(2026, 10, 1), [], [rule])
+    november = merge_month_entries(date(2026, 11, 1), [], [rule])
+    assert summarize(october)["income"] == "2000.00"
+    assert november == []
+    saved_future = {"id":"saved-future","recurrence_id":rule["id"],"kind":"income",
+                    "category_id":"salary","description":"Salário","amount":"2000.00",
+                    "competence":"2026-11-01","due_date":"2026-11-10",
+                    "status":"pending","skipped":False}
+    # A saved future occurrence is retained in the DB, but is hidden from new reports.
+    assert merge_month_entries(date(2026, 11, 1), [saved_future], [rule]) == []
+    saved_october = dict(saved_future,id="saved-oct",competence="2026-10-01")
+    assert len(merge_month_entries(date(2026, 10, 1), [saved_october], [rule])) == 1
+
+
+def test_archiving_one_off_never_changes_older_months():
+    october = {"id":"oct","kind":"expense","description":"Mercado","category_id":"home",
+               "amount":"100.00","due_date":"2026-10-15","competence":"2026-10-01",
+               "status":"pending","skipped":False,"archived_from":"2026-11-01"}
+    assert len(merge_month_entries(date(2026, 10, 1), [october], [])) == 1
+    november = dict(october,id="nov",competence="2026-11-01")
+    assert merge_month_entries(date(2026, 11, 1), [november], []) == []
 
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-1", "0", "1.001", "100000000000"])

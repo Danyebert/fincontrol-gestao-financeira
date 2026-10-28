@@ -12,6 +12,15 @@ create table if not exists public.app_users (
   created_at timestamptz not null default now()
 );
 
+-- Finance people are separate from logins: a spouse can have a financial
+-- identity before accepting the invitation, and historical owners survive.
+create table if not exists public.people (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (length(btrim(name)) between 2 and 100),
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
 create table if not exists public.categories (
   id uuid primary key default gen_random_uuid(),
   name text not null check (length(btrim(name)) between 1 and 70),
@@ -33,8 +42,23 @@ create table if not exists public.recurrences (
   ends_on date check (ends_on is null or (extract(day from ends_on) = 1 and ends_on >= starts_on)),
   stops_before date check (stops_before is null or (extract(day from stops_before) = 1 and stops_before >= starts_on)),
   note text not null default '' check (length(note) <= 1000),
+  income_person_id uuid references public.people(id) on delete restrict,
+  expense_person_a_id uuid references public.people(id) on delete restrict,
+  expense_person_b_id uuid references public.people(id) on delete restrict,
+  expense_person_a_amount numeric(14,2),
   created_by uuid references auth.users(id) on delete set null,
   created_at timestamptz not null default now(),
+  constraint recurrence_distribution_check check (
+    (kind = 'income' and expense_person_a_id is null and expense_person_b_id is null and expense_person_a_amount is null)
+    or (kind = 'expense' and income_person_id is null and (
+      (expense_person_a_id is null and expense_person_b_id is null and expense_person_a_amount is null)
+      or (expense_person_a_id is not null and expense_person_a_amount is not null and (
+        (expense_person_b_id is null and expense_person_a_amount = amount)
+        or (expense_person_b_id is not null and expense_person_b_id <> expense_person_a_id
+            and expense_person_a_amount > 0 and expense_person_a_amount < amount)
+      ))
+    ))
+  ),
   foreign key (category_id, kind) references public.categories(id, kind)
 );
 
@@ -49,6 +73,10 @@ create table if not exists public.entries (
   status text not null default 'pending' check (status in ('pending','settled')),
   settled_at date,
   note text not null default '' check (length(note) <= 1000),
+  income_person_id uuid references public.people(id) on delete restrict,
+  expense_person_a_id uuid references public.people(id) on delete restrict,
+  expense_person_b_id uuid references public.people(id) on delete restrict,
+  expense_person_a_amount numeric(14,2),
   recurrence_id uuid references public.recurrences(id) on delete restrict,
   skipped boolean not null default false,
   created_by uuid references auth.users(id) on delete set null,
@@ -58,7 +86,18 @@ create table if not exists public.entries (
   constraint entries_category_kind foreign key (category_id, kind) references public.categories(id, kind),
   constraint entries_settlement_check check
     ((status = 'pending' and settled_at is null) or (status = 'settled' and settled_at is not null)),
-  constraint entries_skipped_check check (not skipped or status = 'pending')
+  constraint entries_skipped_check check (not skipped or status = 'pending'),
+  constraint entry_distribution_check check (
+    (kind = 'income' and expense_person_a_id is null and expense_person_b_id is null and expense_person_a_amount is null)
+    or (kind = 'expense' and income_person_id is null and (
+      (expense_person_a_id is null and expense_person_b_id is null and expense_person_a_amount is null)
+      or (expense_person_a_id is not null and expense_person_a_amount is not null and (
+        (expense_person_b_id is null and expense_person_a_amount = amount)
+        or (expense_person_b_id is not null and expense_person_b_id <> expense_person_a_id
+            and expense_person_a_amount > 0 and expense_person_a_amount < amount)
+      ))
+    ))
+  )
 );
 
 create index if not exists entries_competence_idx on public.entries(competence);
@@ -148,9 +187,17 @@ begin
   update public.recurrences
   set ends_on = (p_month - interval '1 month')::date where id = p_id;
   insert into public.recurrences
-    (description, kind, category_id, amount, due_day, starts_on, ends_on, stops_before, note, created_by)
+    (description, kind, category_id, amount, due_day, starts_on, ends_on, stops_before, note,
+     income_person_id, expense_person_a_id, expense_person_b_id, expense_person_a_amount, created_by)
   values (p_description, previous.kind, p_category_id, p_amount, p_due_day,
-          p_month, previous.ends_on, previous.stops_before, p_note, (select auth.uid()))
+          p_month, previous.ends_on, previous.stops_before, p_note,
+          previous.income_person_id, previous.expense_person_a_id,
+          previous.expense_person_b_id,
+          case when previous.kind = 'expense' and previous.expense_person_a_id is not null
+               then case when previous.expense_person_b_id is null then p_amount
+                         else greatest(0.01, least(p_amount - 0.01,
+                              round(previous.expense_person_a_amount * p_amount / previous.amount, 2))) end
+               else null end, (select auth.uid()))
   returning * into successor;
   -- Preserve adjustments and payments already recorded in later months without
   -- showing the old instance alongside the new projected recurrence.
@@ -179,6 +226,7 @@ returns boolean language sql stable security definer set search_path = '' as $$
 $$;
 
 alter table public.app_users enable row level security;
+alter table public.people enable row level security;
 alter table public.categories enable row level security;
 alter table public.recurrences enable row level security;
 alter table public.entries enable row level security;
@@ -187,6 +235,16 @@ drop policy if exists users_read on public.app_users;
 create policy users_read on public.app_users for select to authenticated
 using (id = (select auth.uid()) or (select public.is_admin()));
 -- No direct INSERT/UPDATE/DELETE policies for app_users: trusted backend only.
+
+drop policy if exists people_read on public.people;
+create policy people_read on public.people for select to authenticated
+using ((select public.is_approved()));
+drop policy if exists people_admin_insert on public.people;
+create policy people_admin_insert on public.people for insert to authenticated
+with check ((select public.is_admin()));
+drop policy if exists people_admin_update on public.people;
+create policy people_admin_update on public.people for update to authenticated
+using ((select public.is_admin())) with check ((select public.is_admin()));
 
 drop policy if exists categories_read on public.categories;
 create policy categories_read on public.categories for select to authenticated
@@ -222,8 +280,9 @@ create policy entries_delete on public.entries for delete to authenticated
 using ((select public.is_approved()));
 
 -- Restrict API grants; unlike RLS this also controls table-level capabilities.
-revoke all on public.app_users, public.categories, public.recurrences, public.entries from anon, authenticated;
+revoke all on public.app_users, public.people, public.categories, public.recurrences, public.entries from anon, authenticated;
 grant select on public.app_users to authenticated;
+grant select, insert, update on public.people to authenticated;
 grant select, insert, update, delete on public.entries to authenticated;
 grant select, insert, update on public.categories, public.recurrences to authenticated;
 revoke all on function public.touch_entry_updated_at() from public, anon, authenticated;

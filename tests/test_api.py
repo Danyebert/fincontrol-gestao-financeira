@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date
 from unittest.mock import AsyncMock
 
 import httpx
@@ -14,6 +15,10 @@ PROFILE = {
 }
 CATEGORY = {"id":"00000000-0000-0000-0000-000000000002", "kind":"expense", "name":"Moradia", "color":"#e38e46"}
 RULE_ID = "00000000-0000-0000-0000-000000000003"
+PERSON_A = "00000000-0000-0000-0000-000000000031"
+PERSON_B = "00000000-0000-0000-0000-000000000032"
+PEOPLE = [{"id":PERSON_A,"name":"Danyebert","active":True},
+          {"id":PERSON_B,"name":"Esposa","active":True}]
 ENTRY = {"description":"Aluguel", "kind":"expense", "amount":"1000.00", "category_id":CATEGORY["id"],
          "competence":"2026-10-01", "due_date":"2026-10-10", "status":"pending", "note":""}
 RULE = {"id":RULE_ID,"description":"Aluguel", "kind":"expense", "category_id":CATEGORY["id"],
@@ -81,12 +86,16 @@ def test_month_data_and_projection(client,monkeypatch):
             "amount":"1000.00","kind":"expense","category_id":CATEGORY["id"],"due_day":10,
             "starts_on":"2026-01-01","ends_on":None}
     monkeypatch.setattr(module,"financial_year",AsyncMock(return_value=([],[rule],[CATEGORY])))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=PEOPLE))
     response = client.get("/api/dashboard?month=2026-10")
     assert response.status_code == 200
     data = response.json()
     assert data["summary"]["expense"] == "1000.00"
     assert data["summary"]["pending_count"] == 1
     assert data["entries"][0]["virtual"] is True
+    assert len(data["people"]) == 2
+    assert data["summary"]["expense"] == "1000.00"
+    assert "unassigned_expense" not in data["summary"]
     assert len(data["year"]) == 12
     assert client.get("/api/dashboard?month=2026-13").status_code == 422
 
@@ -138,6 +147,7 @@ def test_receiving_recurring_income_persists_only_current_competence(client,monk
     income_rule = dict(RULE,kind="income",category_id=CATEGORY["id"],
                        starts_on="2026-10-01",ends_on=None)
     monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=income_rule))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=[]))
     write = AsyncMock(return_value=[{"id":"received-month"}])
     monkeypatch.setattr(module,"rest_write",write)
     payload = dict(ENTRY,kind="income",recurrence_id=RULE_ID,amount="2300.00",
@@ -158,6 +168,7 @@ def test_reopening_received_income_clears_receipt_date(client,monkeypatch):
                     kind="income",status="settled",settled_at="2026-10-20")
     monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=previous))
     monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=[]))
     write = AsyncMock(return_value=[{"id":previous["id"]}])
     monkeypatch.setattr(module,"rest_write",write)
     data = dict(previous,status="pending",settled_at="2026-10-20")
@@ -171,15 +182,103 @@ def test_reopening_received_income_clears_receipt_date(client,monkeypatch):
 
 def test_csv_report_distinguishes_pending_and_received_income(client,monkeypatch):
     authorize(client)
-    rows = [dict(ENTRY,id="pending-income",kind="income",status="pending",settled_at=None,skipped=False),
-            dict(ENTRY,id="received-income",kind="income",status="settled",
+    rows = [dict(ENTRY,id="00000000-0000-0000-0000-000000000081",kind="income",status="pending",settled_at=None,skipped=False),
+            dict(ENTRY,id="00000000-0000-0000-0000-000000000082",kind="income",status="settled",
                  settled_at="2026-10-12",skipped=False)]
     monkeypatch.setattr(module,"financial_year",AsyncMock(return_value=(rows,[],[CATEGORY])))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=PEOPLE))
     response = client.get("/api/report.csv?year=2026")
     assert response.status_code == 200
     assert "A receber" in response.text
     assert "Recebido" in response.text
     assert "Data de pagamento/recebimento" in response.text
+    assert "Orçamento do casal" not in response.text  # Este CSV contém apenas receitas.
+
+
+def test_csv_reports_shared_expenses_without_personal_split(client,monkeypatch):
+    authorize(client)
+    row = dict(ENTRY,id="apartment",expense_person_a_id=PERSON_A,
+               expense_person_b_id=PERSON_B,expense_person_a_amount="500.00",skipped=False)
+    monkeypatch.setattr(module,"financial_year",AsyncMock(return_value=([row],[],[CATEGORY])))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=PEOPLE))
+    response = client.get("/api/report.csv?year=2026")
+    assert response.status_code == 200
+    assert "Orçamento do casal" in response.text
+    assert "Parte pessoa 1" not in response.text
+    assert "Parte pessoa 2" not in response.text
+
+
+def test_new_expenses_cannot_be_split_but_incomes_track_the_earner(client,monkeypatch):
+    authorize(client,role="member")
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=PEOPLE))
+    write = AsyncMock(return_value=[{"id":"ok"}])
+    monkeypatch.setattr(module,"rest_write",write)
+    split = dict(ENTRY,amount="1460.00",expense_person_a_id=PERSON_A,
+                 expense_person_b_id=PERSON_B,expense_person_a_amount="730.00")
+    response = client.post("/api/entries",json=split,headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 422
+    assert "sem divisão" in response.json()["detail"]
+    assert write.await_count == 0
+    response = client.post("/api/entries",json=dict(ENTRY,amount="1460.00"),
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.args[3]["amount"] == "1460.00"
+    assert write.await_args.args[3]["expense_person_a_id"] is None
+    salary = dict(ENTRY,kind="income",amount="3000.00",income_person_id=PERSON_B)
+    response = client.post("/api/entries",json=salary,headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.args[3]["income_person_id"] == PERSON_B
+
+
+@pytest.mark.parametrize("overrides", [
+    {"expense_person_a_id":PERSON_A,"expense_person_b_id":PERSON_B,
+     "expense_person_a_amount":"1460.00"},
+    {"expense_person_a_id":PERSON_A,"expense_person_b_id":PERSON_A,
+     "expense_person_a_amount":"730.00"},
+    {"expense_person_a_id":PERSON_A,"expense_person_b_id":PERSON_B,
+     "expense_person_a_amount":"729.999"},
+    {"expense_person_a_id":PERSON_A,"expense_person_a_amount":"730.00"},
+    {"income_person_id":PERSON_A},
+])
+def test_rejects_invalid_expense_allocations(client,overrides):
+    authorize(client)
+    response = client.post("/api/entries",json=dict(ENTRY,amount="1460.00",**overrides),
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 422
+
+
+def test_rejects_unapproved_financial_person(client,monkeypatch):
+    authorize(client,role="member")
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=PEOPLE[:1]))
+    write = AsyncMock()
+    monkeypatch.setattr(module,"rest_write",write)
+    response = client.post("/api/entries",json=dict(ENTRY,kind="income",income_person_id=PERSON_B),
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 422
+    assert write.await_count == 0
+
+
+def test_people_directory_is_private_and_admin_controls_names(client,monkeypatch):
+    assert client.get("/api/people").status_code == 401
+    authorize(client,role="member")
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=PEOPLE))
+    assert client.get("/api/people").json() == PEOPLE
+    assert client.post("/api/people",json={"name":"Esposa"},
+                       headers={"X-CSRF-Token":"secret"}).status_code == 403
+    authorize(client)
+    write = AsyncMock(return_value=[PEOPLE[1]])
+    monkeypatch.setattr(module,"rest_write",write)
+    response = client.post("/api/people",json={"name":"Esposa"},
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.args[1] == "people"
+    response = client.request("PATCH",f"/api/people/{PERSON_B}",json={"name":"Vitória"},
+                              headers={"X-CSRF-Token":"secret"})
+    # rest_one uses the mocked list, allowing this model/API test without Supabase.
+    assert response.status_code == 200
+    assert write.await_args.args[0] == "PATCH"
 
 
 def test_admin_routes_forbidden_to_member(client):
@@ -296,3 +395,114 @@ def test_excel_formula_injection_is_escaped(value):
 
 def test_normal_csv_values_are_preserved():
     assert module.csv_safe("Aluguel e condomínio") == "Aluguel e condomínio"
+
+
+def test_record_partial_receipt_requires_auth_and_csrf(client, monkeypatch):
+    payload = {"entry_id":RULE_ID,"request_id":"00000000-0000-0000-0000-000000000099",
+               "amount":"400.00","received_on":"2026-10-05","note":"Primeiro Pix"}
+    assert client.post("/api/income/receipts",json=payload).status_code == 401
+    authorize(client,role="member")
+    spy = AsyncMock(return_value=httpx.Response(200,json={"id":"receipt-id"}))
+    monkeypatch.setattr(module,"sb_call",spy)
+    assert client.post("/api/income/receipts",json=payload).status_code == 403
+    reply = client.post("/api/income/receipts",json=payload,headers={"X-CSRF-Token":"secret"})
+    assert reply.status_code == 200
+    request_payload = spy.await_args.kwargs["payload"]
+    assert request_payload == {"p_entry_id":RULE_ID,"p_request_id":payload["request_id"],
+                               "p_amount":"400.00","p_received_on":"2026-10-05",
+                               "p_note":"Primeiro Pix"}
+    assert "rpc/record_income_receipt" in spy.await_args.args[1]
+    bad = dict(payload,amount="401.123")
+    assert client.post("/api/income/receipts",json=bad,headers={"X-CSRF-Token":"secret"}).status_code == 422
+
+
+def test_receipt_reversal_is_not_delete(client, monkeypatch):
+    authorize(client,role="member")
+    spy = AsyncMock(return_value=httpx.Response(200,json={"id":RULE_ID,"voided_at":"2026-10-25"}))
+    monkeypatch.setattr(module,"sb_call",spy)
+    response = client.post(f"/api/income/receipts/{RULE_ID}/void",json={},headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert spy.await_args.args[:2] == ("POST","/rest/v1/rpc/void_income_receipt")
+
+
+def test_archiving_is_forward_only_and_physical_delete_disabled(client, monkeypatch):
+    authorize(client,role="member")
+    monkeypatch.setattr(module,"current_month",lambda: date(2026, 10, 1))
+    existing = dict(ENTRY,id=RULE_ID,skipped=False)
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=existing))
+    spy = AsyncMock(return_value=[dict(existing,archived_from="2026-10-01")])
+    monkeypatch.setattr(module,"rest_write",spy)
+    assert client.request("DELETE",f"/api/entries/{RULE_ID}",headers={"X-CSRF-Token":"secret"}).status_code == 405
+    old = client.post(f"/api/entries/{RULE_ID}/archive",json={"month":"2026-09-01"},
+                      headers={"X-CSRF-Token":"secret"})
+    assert old.status_code == 422
+    assert spy.await_count == 0
+    response = client.post(f"/api/entries/{RULE_ID}/archive",json={"month":"2026-10-01"},
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert spy.await_args.args[0] == "PATCH"
+    assert spy.await_args.args[1] == "entries"
+    assert spy.await_args.args[3] == {"archived_from":"2026-10-01"}
+
+
+def test_archiving_recurring_rule_preserves_saved_history(client, monkeypatch):
+    authorize(client)
+    monkeypatch.setattr(module,"current_month",lambda: date(2026, 10, 1))
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(RULE)))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=[]))
+    spy = AsyncMock(return_value=[dict(RULE,archived_from="2026-11-01")])
+    monkeypatch.setattr(module,"rest_write",spy)
+    response = client.post(f"/api/recurrences/{RULE_ID}/archive",json={"month":"2026-11-01"},
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert spy.await_args.args[3] == {"archived_from":"2026-11-01"}
+    assert spy.await_args.args[0] == "PATCH"
+    authorize(client,role="member")
+    assert client.post(f"/api/recurrences/{RULE_ID}/archive",json={"month":"2026-11-01"},
+                       headers={"X-CSRF-Token":"secret"}).status_code == 403
+
+
+def test_cannot_archive_a_paid_entry(client, monkeypatch):
+    authorize(client)
+    monkeypatch.setattr(module,"current_month",lambda: date(2026, 10, 1))
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(ENTRY,status="settled")))
+    spy = AsyncMock()
+    monkeypatch.setattr(module,"rest_write",spy)
+    response = client.post(f"/api/entries/{RULE_ID}/archive",json={"month":"2026-10-01"},
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 422
+    assert spy.await_count == 0
+
+
+def test_editing_income_with_partial_receipts_never_loses_collected_money(client, monkeypatch):
+    authorize(client,role="member")
+    original = dict(ENTRY,id=RULE_ID,kind="income",amount="1500.00",status="pending")
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=original))
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    monkeypatch.setattr(module,"active_receipt_info",AsyncMock(return_value=(module.Decimal("1000.00"),date(2026,10,20))))
+    spy = AsyncMock(return_value=[dict(original)])
+    monkeypatch.setattr(module,"rest_write",spy)
+    bad = dict(ENTRY,kind="income",amount="900.00")
+    response = client.request("PUT",f"/api/entries/{RULE_ID}",json=bad,
+                              headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 422
+    assert spy.await_count == 0
+    full = dict(ENTRY,kind="income",amount="1000.00",status="pending")
+    response = client.request("PUT",f"/api/entries/{RULE_ID}",json=full,
+                              headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert spy.await_args.args[3]["status"] == "settled"
+    assert spy.await_args.args[3]["settled_at"] == "2026-10-20"
+
+
+def test_archiving_a_recurrence_with_future_payment_requires_reopening(client, monkeypatch):
+    authorize(client)
+    monkeypatch.setattr(module,"current_month",lambda: date(2026,10,1))
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(RULE)))
+    monkeypatch.setattr(module,"rest_list",AsyncMock(return_value=[{"id":RULE_ID,"kind":"expense","status":"settled"}]))
+    spy = AsyncMock()
+    monkeypatch.setattr(module,"rest_write",spy)
+    response = client.post(f"/api/recurrences/{RULE_ID}/archive",json={"month":"2026-11-01"},
+                           headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 422
+    assert spy.await_count == 0

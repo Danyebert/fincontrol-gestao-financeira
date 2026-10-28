@@ -25,9 +25,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from finance_core import (
     amount_decimal,
+    income_received_amount,
+    entry_archived,
     merge_month_entries,
     month_start,
     summarize,
+    summarize_people,
     valid_uuid,
 )
 
@@ -338,6 +341,10 @@ class AmountInput(BaseModel):
     category_id: str
     amount: Decimal
     note: str = Field(default="", max_length=1000)
+    income_person_id: str | None = None
+    expense_person_a_id: str | None = None
+    expense_person_b_id: str | None = None
+    expense_person_a_amount: Decimal | None = None
 
     @field_validator("description")
     @classmethod
@@ -355,6 +362,38 @@ class AmountInput(BaseModel):
     @classmethod
     def category_valid(cls, value: str) -> str:
         return valid_uuid(value)
+
+    @field_validator("income_person_id", "expense_person_a_id", "expense_person_b_id")
+    @classmethod
+    def person_uuid_valid(cls, value: str | None) -> str | None:
+        return valid_uuid(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def check_distribution(self):
+        if self.kind == "income":
+            if any(item is not None for item in (self.expense_person_a_id,
+                                                    self.expense_person_b_id,
+                                                    self.expense_person_a_amount)):
+                raise ValueError("Receitas pertencem a uma pessoa, sem divisão de despesa.")
+        else:
+            if self.income_person_id is not None:
+                raise ValueError("Despesas devem usar a divisão entre pessoas.")
+            if self.expense_person_a_id is None:
+                if self.expense_person_b_id is not None or self.expense_person_a_amount is not None:
+                    raise ValueError("Selecione o primeiro responsável pela despesa.")
+            else:
+                if self.expense_person_a_amount is None:
+                    raise ValueError("Informe a parte do primeiro responsável.")
+                part = self.expense_person_a_amount
+                if not part.is_finite() or part.as_tuple().exponent < -2:
+                    raise ValueError("A divisão deve ter no máximo duas casas decimais.")
+                if self.expense_person_b_id is None:
+                    if part != self.amount:
+                        raise ValueError("Sem segunda pessoa, o responsável paga o valor total.")
+                elif self.expense_person_a_id == self.expense_person_b_id or not Decimal("0") < part < self.amount:
+                    raise ValueError("Escolha pessoas diferentes e valores positivos que somem o total.")
+                self.expense_person_a_amount = part.quantize(Decimal("0.01"))
+        return self
 
 
 class EntryInput(AmountInput):
@@ -418,6 +457,28 @@ class StopInput(BaseModel):
     month: date
 
 
+class ArchiveInput(BaseModel):
+    month: date
+
+
+class ReceiptInput(BaseModel):
+    entry_id: str
+    amount: Decimal
+    received_on: date
+    request_id: str
+    note: str = Field(default="", max_length=500)
+
+    @field_validator("entry_id", "request_id")
+    @classmethod
+    def check_id(cls, value: str) -> str:
+        return valid_uuid(value)
+
+    @field_validator("amount")
+    @classmethod
+    def check_money(cls, value: Decimal) -> Decimal:
+        return amount_decimal(value)
+
+
 class CategoryInput(BaseModel):
     name: str = Field(min_length=1, max_length=70)
     kind: Literal["income", "expense"]
@@ -431,9 +492,71 @@ async def check_category(token: str, category_id: str, kind: str) -> None:
         raise HTTPException(422, "Categoria incompatível com o tipo de lançamento.")
 
 
+async def check_people(token: str, data: AmountInput) -> None:
+    referenced = {uid for uid in (data.income_person_id, data.expense_person_a_id,
+                                  data.expense_person_b_id) if uid}
+    if referenced:
+        rows = await rest_list("people", token, {"select": "id,active"})
+        if not referenced.issubset({item["id"] for item in rows if item["active"]}):
+            raise HTTPException(422, "Uma pessoa selecionada não está ativa no financeiro do casal.")
+
+
+def ensure_shared_expense(data: AmountInput) -> None:
+    """Do not create fresh person-specific expense allocations after v1.8."""
+    if data.kind == "expense" and data.expense_person_a_id is not None:
+        raise HTTPException(422, "Cadastre o valor integral da despesa no orçamento do casal, sem divisão entre pessoas.")
+
+
 def entry_payload(data: EntryInput) -> dict:
     payload = data.model_dump(mode="json")
     payload["amount"] = str(data.amount)
+    return payload
+
+
+def current_month() -> date:
+    today = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+    return today.replace(day=1)
+
+
+def check_archive_month(value: date) -> None:
+    if value.day != 1 or value < current_month():
+        raise HTTPException(422, "A exclusão só pode começar neste mês ou em um mês futuro. O histórico anterior fica preservado.")
+
+
+async def load_receipt_map(token: str, saved: list[dict]) -> dict[str, list[dict]]:
+    identifiers = [valid_uuid(str(item["id"])) for item in saved
+                   if item["kind"] == "income"]
+    result: dict[str, list[dict]] = {}
+    for start in range(0, len(identifiers), 70):
+        batch = identifiers[start:start + 70]
+        receipts = await rest_list("income_receipts", token, {
+            "entry_id": f"in.({','.join(batch)})",
+            "select": "id,entry_id,amount,received_on,note,created_at,created_by,voided_at,voided_by",
+            "order": "received_on.asc,created_at.asc",
+        })
+        for item in receipts:
+            if item.get("entry_id") in batch:
+                result.setdefault(item["entry_id"], []).append(item)
+    return result
+
+
+async def active_receipt_info(token: str, entry_id: str) -> tuple[Decimal, date | None]:
+    rows = await rest_list("income_receipts", token, {
+        "entry_id": "eq." + valid_uuid(entry_id), "voided_at": "is.null",
+        "select": "amount,received_on",
+    })
+    total = sum((amount_decimal(row["amount"]) for row in rows), Decimal("0.00"))
+    latest = max((date.fromisoformat(row["received_on"]) for row in rows), default=None)
+    return total, latest
+
+
+def guard_entry_receipts(data: EntryInput, paid: Decimal, latest: date | None) -> dict:
+    payload = entry_payload(data)
+    if paid:
+        if data.kind != "income" or paid > data.amount:
+            raise HTTPException(422, "O valor da receita não pode ficar abaixo do que já foi recebido.")
+        payload["status"] = "settled" if paid == data.amount else "pending"
+        payload["settled_at"] = latest.isoformat() if paid == data.amount and latest else None
     return payload
 
 
@@ -460,19 +583,31 @@ async def financial_year(token: str, year: int) -> tuple[list[dict], list[dict],
 
 async def dashboard_data(token: str, month: date) -> dict:
     saved, rules, categories = await financial_year(token, month.year)
+    receipt_map = await load_receipt_map(token, saved)
+    people = await rest_list("people", token, {"select": "id,name,active", "order": "created_at.asc"})
     years: list[dict] = []
     requested: list[dict] = []
     for number in range(1, 13):
         current = date(month.year, number, 1)
         monthly_saved = [e for e in saved if e["competence"] == current.isoformat()]
-        combined = merge_month_entries(current, monthly_saved, rules)
-        report = summarize(combined, categories)
+        combined = merge_month_entries(current, monthly_saved, rules, receipt_map)
+        report = {**summarize(combined, categories), **summarize_people(combined, people)}
         years.append({"month": current.strftime("%Y-%m"), **report})
         if current == month:
             requested = combined
     summary = next(item for item in years if item["month"] == month.strftime("%Y-%m"))
+    rules_by_id = {str(rule["id"]): rule for rule in rules}
+    archived = []
+    for e in saved:
+        if e["competence"] != month.isoformat():
+            continue
+        rule = rules_by_id.get(str(e.get("recurrence_id")))
+        if entry_archived(e, month, rule):
+            archived.append(dict(e, virtual=False,
+                                 archived_from=e.get("archived_from") or (rule or {}).get("archived_from")))
     return {"month": month.strftime("%Y-%m"), "entries": requested,
-            "categories": categories, "recurrences": rules,
+            "archived_entries": archived,
+            "categories": categories, "recurrences": rules, "people": people,
             "summary": summary, "year": years}
 
 
@@ -488,7 +623,9 @@ async def dashboard(month: str, session: UserSession):
 @app.post("/api/entries")
 async def create_entry(data: EntryInput, request: Request, session: UserSession):
     csrf_guard(request)
+    ensure_shared_expense(data)
     await check_category(session.token, data.category_id, data.kind)
+    await check_people(session.token, data)
     saved = await rest_write("POST", "entries", session.token,
                              {**entry_payload(data), "created_by": session.user["id"], "skipped": False})
     return saved[0]
@@ -498,11 +635,15 @@ async def create_entry(data: EntryInput, request: Request, session: UserSession)
 async def update_entry(entry_id: str, data: EntryInput, request: Request, session: UserSession):
     csrf_guard(request)
     existing = await rest_one("entries", session.token, entry_id)
+    if existing.get("archived_from"):
+        raise HTTPException(422, "Este lançamento já está excluído logicamente. O histórico é imutável.")
     if existing.get("recurrence_id"):
         if data.competence.isoformat() != existing["competence"] or data.kind != existing["kind"] or data.category_id != existing["category_id"]:
             raise HTTPException(422, "Uma ocorrência recorrente mantém competência, tipo e categoria.")
     await check_category(session.token, data.category_id, data.kind)
-    saved = await rest_write("PATCH", "entries", session.token, entry_payload(data),
+    await check_people(session.token, data)
+    paid, latest = await active_receipt_info(session.token, entry_id) if existing["kind"] == "income" else (Decimal("0.00"), None)
+    saved = await rest_write("PATCH", "entries", session.token, guard_entry_receipts(data, paid, latest),
                              {"id": "eq." + valid_uuid(entry_id)})
     return saved[0] if saved else {"ok": True}
 
@@ -510,22 +651,83 @@ async def update_entry(entry_id: str, data: EntryInput, request: Request, sessio
 @app.delete("/api/entries/{entry_id}")
 async def delete_entry(entry_id: str, request: Request, session: UserSession):
     csrf_guard(request)
-    await rest_one("entries", session.token, entry_id)
-    await rest_write("DELETE", "entries", session.token, None,
-                     {"id": "eq." + valid_uuid(entry_id)})
-    return {"ok": True}
+    raise HTTPException(405, "Exclusão definitiva desativada. Use a exclusão lógica com mês de início.")
+
+
+@app.post("/api/entries/{entry_id}/archive")
+async def archive_entry(entry_id: str, data: ArchiveInput, request: Request, session: UserSession):
+    csrf_guard(request)
+    check_archive_month(data.month)
+    existing = await rest_one("entries", session.token, entry_id)
+    if existing.get("archived_from"):
+        raise HTTPException(422, "Este lançamento já está excluído logicamente. O histórico é imutável.")
+    if date.fromisoformat(existing["competence"]) < data.month:
+        raise HTTPException(422, "Esse lançamento só existe em sua competência. Para preservá-la, não há efeito futuro a excluir.")
+    if existing["status"] == "settled":
+        raise HTTPException(422, "Reabra o pagamento ou recebimento antes de excluir este lançamento.")
+    if existing["kind"] == "income" and (await active_receipt_info(session.token, entry_id))[0]:
+        raise HTTPException(422, "Estorne os recebimentos parciais antes de excluir esta receita.")
+    saved = await rest_write("PATCH", "entries", session.token,
+                             {"archived_from": data.month.isoformat()},
+                             {"id": "eq." + valid_uuid(entry_id)})
+    return saved[0] if saved else {"ok": True}
+
+
+@app.post("/api/income/receipts")
+async def record_receipt(data: ReceiptInput, request: Request, session: UserSession):
+    csrf_guard(request)
+    response = await sb_call("POST", "/rest/v1/rpc/record_income_receipt", token=session.token,
+                             payload={"p_entry_id": data.entry_id, "p_amount": str(data.amount),
+                                      "p_received_on": data.received_on.isoformat(),
+                                      "p_note": data.note.strip(), "p_request_id": data.request_id})
+    if response.status_code >= 400:
+        server_message = str(response.json().get("message", "")) if response.headers.get("content-type", "").startswith("application/json") else ""
+        if "exceeds remaining" in server_message:
+            raise HTTPException(422, "O valor informado ultrapassa o saldo a receber desta receita.")
+        if "legacy paid income" in server_message:
+            raise HTTPException(422, "Esta receita foi recebida integralmente antes. Use Desfazer antes de registrar parcelas.")
+        if "already used" in server_message:
+            raise HTTPException(409, "Esta tentativa de recebimento já foi registrada com outros dados. Reabra o painel e tente novamente.")
+        raise HTTPException(422, "Recebimento não registrado. Confira o saldo disponível e se a receita está ativa.")
+    return response.json()
+
+
+@app.post("/api/income/receipts/{receipt_id}/void")
+async def void_receipt(receipt_id: str, request: Request, session: UserSession):
+    csrf_guard(request)
+    response = await sb_call("POST", "/rest/v1/rpc/void_income_receipt", token=session.token,
+                             payload={"p_receipt_id": valid_uuid(receipt_id)})
+    assert_ok(response, "Não foi possível estornar o recebimento.")
+    return response.json()
 
 
 @app.put("/api/occurrences")
 async def save_occurrence(data: OccurrenceInput, request: Request, session: UserSession):
     csrf_guard(request)
     rule = await rest_one("recurrences", session.token, data.recurrence_id)
+    if rule.get("archived_from") and data.competence >= date.fromisoformat(rule["archived_from"]):
+        raise HTTPException(422, "Esta recorrência foi excluída a partir da competência informada.")
     if (rule["kind"] != data.kind or rule["category_id"] != data.category_id
             or data.competence < date.fromisoformat(rule["starts_on"])
             or (rule["ends_on"] and data.competence > date.fromisoformat(rule["ends_on"]))):
         raise HTTPException(422, "Recorrência incompatível com o mês, tipo ou categoria.")
+    await check_people(session.token, data)
     payload = entry_payload(data)
     payload["created_by"] = session.user["id"]
+    if data.skipped and data.competence < current_month():
+        raise HTTPException(422, "Não é possível ignorar lançamentos de competências anteriores. O histórico deve ser preservado.")
+    existing_month = await rest_list("entries", session.token, {
+        "recurrence_id": "eq." + data.recurrence_id,
+        "competence": "eq." + data.competence.isoformat(), "select": "id,kind,status",
+    }) if data.kind == "income" or data.skipped else []
+    if data.skipped and any(item["status"] == "settled" for item in existing_month):
+        raise HTTPException(422, "Reabra o recebimento ou pagamento antes de ignorar este mês.")
+    if existing_month and data.kind == "income":
+        paid, latest = await active_receipt_info(session.token, existing_month[0]["id"])
+        if paid and data.skipped:
+            raise HTTPException(422, "Estorne os recebimentos antes de ignorar este mês.")
+        payload = guard_entry_receipts(data, paid, latest)
+        payload["skipped"] = data.skipped
     if rule.get("stops_before") and data.competence >= date.fromisoformat(rule["stops_before"]):
         # Previously saved future installments stay editable, but no NEW one
         # may be inserted after cancellation. Avoid INSERT ... ON CONFLICT:
@@ -551,7 +753,9 @@ async def save_occurrence(data: OccurrenceInput, request: Request, session: User
 @app.post("/api/recurrences")
 async def create_recurrence(data: RecurrenceInput, request: Request, session: AdminSession):
     csrf_guard(request)
+    ensure_shared_expense(data)
     await check_category(session.token, data.category_id, data.kind)
+    await check_people(session.token, data)
     payload = data.model_dump(mode="json")
     payload.update({"amount": str(data.amount), "created_by": session.user["id"]})
     saved = await rest_write("POST", "recurrences", session.token, payload)
@@ -574,6 +778,7 @@ async def edit_recurrence(recurrence_id: str, data: RecurrenceEditInput,
         if linked:
             raise HTTPException(422, "Esta recorrência já possui lançamentos salvos. Mantenha a categoria original.")
     await check_category(session.token, data.category_id, data.kind)
+    await check_people(session.token, data)
     payload = data.model_dump(mode="json")
     payload["amount"] = str(data.amount)
     saved = await rest_write("PATCH", "recurrences", session.token, payload,
@@ -590,7 +795,15 @@ async def revise_recurrence(recurrence_id: str, data: RevisionInput,
     rule = await rest_one("recurrences", session.token, recurrence_id)
     if data.kind != rule["kind"] or data.month.day != 1:
         raise HTTPException(422, "Tipo e competência não podem ser alterados nesta revisão.")
+    # The historical RPC preserves the previous rule's person allocation;
+    # reject silent changes to responsibility on this advanced endpoint.
+    for field in ("income_person_id", "expense_person_a_id", "expense_person_b_id",
+                  "expense_person_a_amount"):
+        proposed = getattr(data, field)
+        if proposed is not None and str(proposed) != str(rule.get(field)):
+            raise HTTPException(422, "Para mudar a divisão entre pessoas, edite a recorrência existente.")
     await check_category(session.token, data.category_id, data.kind)
+    await check_people(session.token, data)
     response = await sb_call("POST", "/rest/v1/rpc/revise_recurrence", token=session.token, payload={
         "p_id": rule["id"], "p_month": data.month.isoformat(),
         "p_description": data.description, "p_category_id": data.category_id,
@@ -619,6 +832,28 @@ async def stop_recurrence(recurrence_id: str, data: StopInput, request: Request,
     return saved[0]
 
 
+@app.post("/api/recurrences/{recurrence_id}/archive")
+async def archive_recurrence(recurrence_id: str, data: ArchiveInput,
+                             request: Request, session: AdminSession):
+    csrf_guard(request)
+    check_archive_month(data.month)
+    rule = await rest_one("recurrences", session.token, recurrence_id)
+    if rule.get("archived_from"):
+        raise HTTPException(422, "Esta recorrência já foi excluída. O corte anterior não pode ser alterado.")
+    saved_months = await rest_list("entries", session.token,
+                                   {"recurrence_id": "eq." + valid_uuid(recurrence_id),
+                                    "competence": "gte." + data.month.isoformat(), "select": "id,status,kind"})
+    if any(item["status"] == "settled" for item in saved_months):
+        raise HTTPException(422, "Existem meses futuros pagos/recebidos. Reabra esses lançamentos antes de excluir a regra.")
+    for item in saved_months:
+        if item["kind"] == "income" and (await active_receipt_info(session.token, item["id"]))[0]:
+            raise HTTPException(422, "Há recebimentos parciais nos próximos meses. Estorne-os antes de excluir a regra.")
+    saved = await rest_write("PATCH", "recurrences", session.token,
+                             {"archived_from": data.month.isoformat()},
+                             {"id": "eq." + valid_uuid(recurrence_id)})
+    return saved[0] if saved else {"ok": True}
+
+
 @app.post("/api/categories")
 async def create_category(data: CategoryInput, request: Request, session: AdminSession):
     csrf_guard(request)
@@ -629,21 +864,60 @@ async def create_category(data: CategoryInput, request: Request, session: AdminS
     return saved[0]
 
 
+class PersonInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=2, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, name: str) -> str:
+        if len(name.strip()) < 2:
+            raise ValueError("Informe um nome com ao menos dois caracteres.")
+        return name.strip()
+
+
+@app.get("/api/people")
+async def list_people(session: UserSession):
+    return await rest_list("people", session.token,
+                           {"select": "id,name,active,created_at", "order": "created_at.asc"})
+
+
+@app.post("/api/people")
+async def create_person(data: PersonInput, request: Request, session: AdminSession):
+    csrf_guard(request)
+    rows = await rest_write("POST", "people", session.token, {"name": data.name})
+    return rows[0]
+
+
+@app.patch("/api/people/{person_id}")
+async def rename_person(person_id: str, data: PersonInput, request: Request, session: AdminSession):
+    csrf_guard(request)
+    await rest_one("people", session.token, person_id)
+    rows = await rest_write("PATCH", "people", session.token, {"name": data.name},
+                            {"id": "eq." + valid_uuid(person_id)})
+    return rows[0]
+
+
 @app.get("/api/report.csv")
 async def csv_report(year: int, session: UserSession):
     if not 2000 <= year <= 2100:
         raise HTTPException(422, "Ano inválido.")
     saved, rules, categories = await financial_year(session.token, year)
+    receipts = await load_receipt_map(session.token, saved)
+    people = await rest_list("people", session.token, {"select": "id,name"})
     category_names = {c["id"]: c["name"] for c in categories}
+    person_names = {p["id"]: p["name"] for p in people}
     buffer = io.StringIO()
     buffer.write("\ufeff")
     writer = csv.writer(buffer, delimiter=";")
     writer.writerow(["Competência", "Vencimento", "Tipo", "Descrição", "Categoria",
-                     "Valor (R$)", "Situação", "Data de pagamento/recebimento", "Recorrente", "Observação"])
+                     "Valor total (R$)", "Origem da receita / orçamento compartilhado",
+                     "Situação", "Data de pagamento/recebimento", "Recorrente", "Observação",
+                     "Recebido (R$)", "Ainda a receber (R$)", "Parcelas recebidas"])
     for number in range(1, 13):
         current = date(year, number, 1)
         rows = merge_month_entries(current,
-                                   [e for e in saved if e["competence"] == current.isoformat()], rules)
+                                   [e for e in saved if e["competence"] == current.isoformat()], rules, receipts)
         for entry in rows:
             if entry["skipped"]:
                 continue
@@ -652,11 +926,18 @@ async def csv_report(year: int, session: UserSession):
                 "Receita" if entry["kind"] == "income" else "Despesa", csv_safe(entry["description"]),
                 csv_safe(category_names.get(entry["category_id"], "")),
                 str(amount_decimal(entry["amount"])).replace(".", ","),
-                ("Recebido" if entry["kind"] == "income" else "Quitado")
-                if entry["status"] == "settled" else
-                ("A receber" if entry["kind"] == "income" else "Pendente"),
+                csv_safe(person_names.get(entry.get("income_person_id"), "Não atribuído"))
+                if entry["kind"] == "income" else "Orçamento do casal",
+                ("Recebido" if income_received_amount(entry) == amount_decimal(entry["amount"])
+                 else "Parcialmente recebido" if income_received_amount(entry) else "A receber")
+                if entry["kind"] == "income" else ("Quitado" if entry["status"] == "settled" else "Pendente"),
                 entry.get("settled_at") or "", "Sim" if entry.get("recurrence_id") else "Não",
                 csv_safe(entry.get("note") or ""),
+                str(income_received_amount(entry)).replace(".", ",") if entry["kind"] == "income" else "",
+                str(amount_decimal(entry["amount"]) - income_received_amount(entry)).replace(".", ",")
+                if entry["kind"] == "income" else "",
+                csv_safe(" | ".join(f"{r['received_on']}: {r['amount']}"
+                                    for r in entry.get("receipts", []) if not r.get("voided_at"))),
             ])
     return Response(buffer.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="relatorio_financeiro_{year}.csv"'})
