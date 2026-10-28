@@ -100,7 +100,7 @@ function renderDashboard() {
   $('#kpi-pending').textContent = report.pending_count;
   $('#income-hint').textContent = `Recebido: ${money(report.received)}`;
   $('#expense-hint').textContent = `Pago: ${money(report.paid)}`;
-  $('#pending-hint').textContent = `${money(report.pending_expense)} em despesas pendentes`;
+  $('#pending-hint').textContent = `A receber: ${money(report.pending_income)} · A pagar: ${money(report.pending_expense)}`;
   renderTrend(state.data.year);
   renderCategory(report.expenses_by_category || [], Number(report.expense));
   const page = pager.paginate(state.data.entries, state.pages.dashboard, 7);
@@ -126,19 +126,17 @@ function categoryChip(id) {
 }
 function statusTag(entry) {
   if (entry.skipped) return `<span class="tag skipped">Ignorado</span>`;
-  if (entry.kind === 'income') return `<span class="tag settled">Recebido</span>`;
-  return entry.status === 'settled' ? `<span class="tag settled">Quitado</span>` : `<span class="tag pending">Pendente</span>`;
+  if (entry.status === 'settled') return `<span class="tag settled">${entry.kind === 'income' ? 'Recebido' : 'Quitado'}</span>`;
+  return `<span class="tag pending">${entry.kind === 'income' ? 'A receber' : 'Pendente'}</span>`;
 }
 function entryRow(entry) {
   const identifier = safe(entry.id);
   const recurring = entry.recurrence_id ? `<span class="entry-note">↻ Recorrente</span>` : '';
   const action = entry.skipped
     ? `<button class="action-button" data-action="restore" data-id="${identifier}">Restaurar</button>`
-    : entry.kind === 'income'
-      ? ''
     : entry.status === 'pending'
-      ? `<button class="action-button" data-action="settle" data-id="${identifier}">Dar baixa</button>`
-      : `<button class="action-button quiet" data-action="unsettle" data-id="${identifier}">Reabrir</button>`;
+      ? `<button class="action-button" data-action="settle" data-id="${identifier}">${entry.kind==='income'?'Receber':'Dar baixa'}</button>`
+      : `<button class="action-button quiet" data-action="unsettle" data-id="${identifier}">${entry.kind==='income'?'Desfazer':'Reabrir'}</button>`;
   return `<tr><td><span class="entry-name">${safe(entry.description)}</span>${recurring}</td><td>${categoryChip(entry.category_id)}</td><td>${formatDate(entry.due_date)}</td><td class="amount ${entry.kind==='income'?'income-amount':''}">${entry.kind==='income'?'+':'−'} ${money(entry.amount)}</td><td>${statusTag(entry)}</td><td class="align-right"><div class="row-actions">${action}<button class="action-button quiet" data-action="edit" data-id="${identifier}">Editar</button><button class="action-button quiet" data-action="delete" data-id="${identifier}" aria-label="${entry.recurrence_id?'Restaurar ou ignorar lançamento':'Excluir lançamento'}">⋯</button></div></td></tr>`;
 }
 
@@ -243,11 +241,14 @@ function updateCategorySelect(chosen) {
 
 function updateSettlementFields() {
   const isIncome = $('#f-kind').value === 'income';
-  $('#settlement-fields').classList.toggle('hidden', isIncome);
-  if (isIncome) {
-    $('#f-status').value = 'settled';
-    $('#f-settled-at').value = $('#f-due-date').value;
-  }
+  $('#f-due-label').textContent = isIncome ? 'Previsão de recebimento' : 'Vencimento';
+  $('#f-status-pending').textContent = isIncome ? 'A receber' : 'Pendente';
+  $('#f-status-settled').textContent = isIncome ? 'Recebido' : 'Quitado';
+  $('#f-settled-label').textContent = isIncome ? 'Data do recebimento' : 'Data da quitação';
+  const settled = $('#f-status').value === 'settled';
+  $('#f-settled-at').disabled = !settled;
+  if (settled && !$('#f-settled-at').value) $('#f-settled-at').value = localToday();
+  if (!settled) $('#f-settled-at').value = '';
 }
 
 function setFormMode(mode) {
@@ -262,7 +263,7 @@ function setFormMode(mode) {
   $('#editor-eyebrow').textContent = editingRule ? 'EDITAR REGRA EXISTENTE' : mode === 'revise' ? 'NOVA VERSÃO DA REGRA' : recurring ? 'PLANEJAMENTO MENSAL' : 'MOVIMENTAÇÃO FINANCEIRA';
   $('#editor-title').textContent = editingRule ? 'Editar recorrência' : mode === 'revise' ? 'Revisar recorrência' : recurring ? 'Nova recorrência' : 'Lançamento financeiro';
   $('#save-editor').textContent = editingRule ? 'Salvar alterações' : mode === 'revise' ? 'Criar nova regra' : 'Salvar';
-  $('#form-help').textContent = editingRule ? 'A edição altera esta mesma regra nos meses projetados, sem criar outra linha. Meses com lançamentos já salvos mantêm seus valores registrados; o período original não muda.' : mode === 'revise' ? 'A revisão vale a partir do mês escolhido. Meses anteriores mantêm a regra antiga.' : recurring ? 'Se escolher um dia que não exista no mês, será usado o último dia (ex.: dia 31 em fevereiro).' : '';
+  $('#form-help').textContent = editingRule ? 'A edição altera esta mesma regra nos meses projetados, sem criar outra linha. Meses com lançamentos já salvos mantêm seus valores registrados; o período original não muda.' : mode === 'revise' ? 'A revisão vale a partir do mês escolhido. Meses anteriores mantêm a regra antiga.' : recurring ? 'Se escolher um dia que não exista no mês, será usado o último dia (ex.: dia 31 em fevereiro).' : 'Selecione A receber/Pendente enquanto não houver confirmação. Ao marcar Recebido/Quitado, informe a data; uma ocorrência recorrente altera apenas este mês.';
 }
 
 function openEditor(mode='entry', item=null) {
@@ -311,10 +312,9 @@ function formPayload() {
   if (mode === 'edit-recurrence') return {...shared, due_day:Number($('#f-due-day').value)};
   if (mode === 'recurrence') return {...shared, due_day:Number($('#f-due-day').value), starts_on:$('#f-starts-on').value+'-01', ends_on:$('#f-ends-on').value ? $('#f-ends-on').value+'-01' : null};
   if (mode === 'revise') return {...shared, due_day:Number($('#f-due-day').value), month:$('#f-starts-on').value+'-01'};
-  const isIncome = shared.kind === 'income';
-  const status = isIncome ? 'settled' : $('#f-status').value;
+  const status = $('#f-status').value;
   const body = {...shared, competence:$('#f-month').value+'-01', due_date:$('#f-due-date').value,
-    status, settled_at:isIncome ? $('#f-due-date').value : status === 'settled' ? ($('#f-settled-at').value || localToday()) : null};
+    status, settled_at:status === 'settled' ? ($('#f-settled-at').value || localToday()) : null};
   if (state.editor.item?.recurrence_id) {body.recurrence_id=state.editor.item.recurrence_id; body.skipped=false;}
   return body;
 }
@@ -360,7 +360,6 @@ async function actionEntry(action, id) {
   const item = state.data.entries.find(row => row.id === id);
   if (!item) return;
   if (action === 'edit') {openEditor('entry', item);return;}
-  if (item.kind === 'income' && ['settle','unsettle'].includes(action)) return;
   try {
     if (action === 'settle') await persistEntry(item,{status:'settled',settled_at:localToday(),skipped:false});
     else if (action === 'unsettle' || action === 'restore') await persistEntry(item,{status:'pending',settled_at:null,skipped:false});
@@ -486,7 +485,6 @@ function installEvents() {
   $('#close-editor').addEventListener('click',closeModal);
   $('#cancel-editor').addEventListener('click',closeModal);
   $('#f-kind').addEventListener('change',()=>{updateCategorySelect();updateSettlementFields();});
-  $('#f-due-date').addEventListener('change',()=>{if($('#f-kind').value==='income')updateSettlementFields();});
   $('#new-category').addEventListener('click',async()=>{
     const kind=$('#f-kind').value;
     const name=prompt(`Nome da nova categoria de ${kind==='income'?'receita':'despesa'}:`);
@@ -498,7 +496,7 @@ function installEvents() {
       toast('Categoria criada.');
     }catch(error){formError(error);}
   });
-  $('#f-status').addEventListener('change',()=>{if($('#f-status').value==='pending')$('#f-settled-at').value='';});
+  $('#f-status').addEventListener('change',updateSettlementFields);
   $('#skip-occurrence').addEventListener('click',async()=>{
     const item=state.editor?.item;
     if(!item)return;

@@ -78,20 +78,21 @@ def test_stopping_in_later_month_keeps_prior_months():
     assert not recurrence_active(stopped, date(2026, 12, 1))
 
 
-def test_recurring_income_is_received_automatically_without_pending_settlement():
+def test_recurring_income_starts_pending_until_month_is_received():
     salary = dict(RULE, kind="income", category_id="salary", amount="2300.00",
                   description="Salário")
     row = merge_month_entries(date(2026, 11, 1), [], [salary])[0]
-    assert row["status"] == "settled"
-    assert row["settled_at"] == "2026-11-30"
+    assert row["status"] == "pending"
+    assert row["settled_at"] is None
     summary = summarize([row])
     assert summary["income"] == "2300.00"
-    assert summary["received"] == "2300.00"
-    assert summary["pending_count"] == 0
-    assert summary["pending_income"] == "0.00"
+    assert summary["received"] == "0.00"
+    assert summary["realized_balance"] == "0.00"
+    assert summary["pending_count"] == 1
+    assert summary["pending_income"] == "2300.00"
 
 
-def test_old_pending_income_is_displayed_as_received_without_changing_other_entries():
+def test_pending_income_status_is_preserved_without_silent_conversion():
     old_income = {
         "id":"salary-saved", "kind":"income", "recurrence_id":None,
         "category_id":"salary", "description":"Salário", "amount":"2300.00",
@@ -99,15 +100,60 @@ def test_old_pending_income_is_displayed_as_received_without_changing_other_entr
         "status":"pending", "settled_at":None, "skipped":False,
     }
     rows = merge_month_entries(date(2026, 11, 1), [old_income], [])
-    assert rows[0]["status"] == "settled"
-    assert rows[0]["settled_at"] == "2026-11-10"
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["settled_at"] is None
     assert old_income["status"] == "pending"  # read projection does not mutate DB rows
     report = summarize(rows)
-    assert report["received"] == "2300.00" and report["pending_count"] == 0
+    assert report["received"] == "0.00" and report["pending_count"] == 1
+    assert report["pending_income"] == "2300.00"
     expense = dict(old_income, id="expense", kind="expense", amount="100.00")
     expense_report = summarize([expense])
     assert expense_report["pending_count"] == 1
     assert expense_report["pending_expense"] == "100.00"
+
+
+def test_receiving_one_month_of_salary_does_not_receive_other_months():
+    salary = dict(RULE, kind="income", category_id="salary", amount="2300.00",
+                  description="Salário")
+    saved = [{"id":"payment-nov", "kind":"income", "recurrence_id":salary["id"],
+              "category_id":"salary", "description":"Salário", "amount":"2300.00",
+              "competence":"2026-11-01", "due_date":"2026-11-30",
+              "status":"settled", "settled_at":"2026-11-28", "skipped":False}]
+    november = merge_month_entries(date(2026, 11, 1), saved, [salary])
+    december = merge_month_entries(date(2026, 12, 1), [], [salary])
+    assert len(november) == 1 and not november[0]["virtual"]
+    assert november[0]["status"] == "settled"
+    assert summarize(november)["received"] == "2300.00"
+    assert december[0]["status"] == "pending"
+    assert summarize(december)["received"] == "0.00"
+
+
+def test_existing_received_income_keeps_its_settlement_date():
+    received = {"id":"paid", "kind":"income", "recurrence_id":None,
+                "category_id":"salary", "description":"Salário", "amount":"1800.00",
+                "competence":"2026-10-01", "due_date":"2026-10-10",
+                "status":"settled", "settled_at":"2026-10-12", "skipped":False}
+    row = merge_month_entries(date(2026, 10, 1), [received], [])[0]
+    assert row["settled_at"] == "2026-10-12"
+    assert summarize([row])["received"] == "1800.00"
+
+
+def test_pending_income_and_expense_are_both_counted_as_pending():
+    rows = [
+        {"kind":"income", "amount":"1000.00", "status":"pending", "category_id":"salary"},
+        {"kind":"expense", "amount":"100.00", "status":"pending", "category_id":"home"},
+        {"kind":"income", "amount":"250.00", "status":"settled", "category_id":"salary"},
+        {"kind":"expense", "amount":"50.00", "status":"settled", "category_id":"home"},
+    ]
+    report = summarize(rows)
+    assert report["income"] == "1250.00"
+    assert report["expense"] == "150.00"
+    assert report["received"] == "250.00"
+    assert report["paid"] == "50.00"
+    assert report["realized_balance"] == "200.00"
+    assert report["pending_income"] == "1000.00"
+    assert report["pending_expense"] == "100.00"
+    assert report["pending_count"] == 2
 
 
 def test_skipped_income_is_not_counted_as_received():

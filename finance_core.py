@@ -60,15 +60,8 @@ def merge_month_entries(month: date, saved: list[dict], rules: list[dict]) -> li
     Standalone entries are unaffected. A skipped occurrence remains visible
     as a crossed-out item but is omitted from totals.
     """
-    merged = []
-    for item in saved:
-        saved_item = dict(item, virtual=False)
-        # Legacy income entries could be pending before v1.3. Income is
-        # recognized when registered; only expenses require manual settlement.
-        if saved_item["kind"] == "income" and not saved_item.get("skipped"):
-            saved_item["status"] = "settled"
-            saved_item["settled_at"] = saved_item.get("settled_at") or saved_item["due_date"]
-        merged.append(saved_item)
+    # Persisted settlement status always wins, for both expenses and income.
+    merged = [dict(item, virtual=False) for item in saved]
     overrides = {str(item["recurrence_id"]) for item in saved if item.get("recurrence_id")}
     for rule in rules:
         rule_id = str(rule["id"])
@@ -82,9 +75,7 @@ def merge_month_entries(month: date, saved: list[dict], rules: list[dict]) -> li
             "amount": str(amount_decimal(rule["amount"])),
             "competence": month.isoformat(),
             "due_date": due_date(month, int(rule["due_day"])).isoformat(),
-            "status": "settled" if rule["kind"] == "income" else "pending",
-            "settled_at": due_date(month, int(rule["due_day"])).isoformat()
-            if rule["kind"] == "income" else None,
+            "status": "pending", "settled_at": None,
             "note": rule.get("note", ""), "recurrence_id": rule_id,
             "skipped": False, "virtual": True,
         })
@@ -106,12 +97,13 @@ def summarize(entries: list[dict], categories: list[dict] | None = None) -> dict
         amount = amount_decimal(entry["amount"])
         kind = entry["kind"]
         results[kind] += amount
-        if kind == "income":
-            results["received"] += amount
-        elif entry["status"] == "settled":
-            results["paid"] += amount
+        if entry["status"] == "settled":
+            if kind == "income":
+                results["received"] += amount
+            else:
+                results["paid"] += amount
         else:
-            results["pending_expense"] += amount
+            results["pending_income" if kind == "income" else "pending_expense"] += amount
         bucket = income_by_category if kind == "income" else expense_by_category
         category = str(entry["category_id"])
         bucket[category] = bucket.get(category, zero) + amount
@@ -132,8 +124,8 @@ def summarize(entries: list[dict], categories: list[dict] | None = None) -> dict
         "expenses_by_category": items(expense_by_category),
         "income_by_category": items(income_by_category),
         "count": sum(not x.get("skipped", False) for x in entries),
-        "pending_count": sum(x["kind"] == "expense" and x["status"] == "pending"
-                             and not x.get("skipped", False) for x in entries),
+        "pending_count": sum(x["status"] == "pending" and not x.get("skipped", False)
+                             for x in entries),
     }
 
 

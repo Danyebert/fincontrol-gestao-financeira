@@ -58,7 +58,6 @@ create table if not exists public.entries (
   constraint entries_category_kind foreign key (category_id, kind) references public.categories(id, kind),
   constraint entries_settlement_check check
     ((status = 'pending' and settled_at is null) or (status = 'settled' and settled_at is not null)),
-  constraint entries_income_received_check check (kind <> 'income' or skipped or status = 'settled'),
   constraint entries_skipped_check check (not skipped or status = 'pending')
 );
 

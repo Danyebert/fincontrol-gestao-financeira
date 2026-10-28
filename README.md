@@ -14,7 +14,7 @@ Projetado para uma instalação pequena, como finanças pessoais ou familiares, 
 - Dashboard com **gráfico anual vetorial** ajustado às receitas/despesas por mês e **gráfico de rosca** de despesas por categoria, com valores e percentuais.
 - **Paginação dos lançamentos** na visão geral (7 registros por página) e na listagem completa (10, 20 ou 50 por página), com contagem de registros e navegação anterior/próxima. Busca e filtros consideram todos os lançamentos do mês, não apenas a página visível.
 - Categorias com ícones associados ao nome (Salário, Moradia, Assinaturas etc.) e listas de **receitas fixas** e **despesas fixas** separadas.
-- **Receitas são registradas como Recebido automaticamente** (inclusive receitas fixas projetadas); não possuem botão de baixa. Apenas despesas podem ficar pendentes, receber baixa e ser reabertas.
+- **Receitas têm controle de recebimento**, como as despesas: `A receber → Receber → Recebido`, com opção de desfazer. Receitas recorrentes ficam a receber em cada mês até a confirmação individual; despesas continuam `Pendente → Dar baixa → Quitado`.
 - Lançamentos avulsos e regras recorrentes mensais com vencimento de dia 1–31, início e término opcionais.
 - Quitação ou ajuste de uma recorrência em um mês sem alterar outros meses.
 - **Editar** uma recorrência existente altera a mesma regra, sem duplicar linhas. Ocorrências mensais já salvas mantêm os seus valores.
@@ -31,9 +31,13 @@ Ao clicar em **Editar**, o valor é atualizado **na mesma recorrência** e passa
 
 O botão **Encerrar** interrompe novas projeções a partir do mês em que você estiver navegando, ou do início da regra quando ela ainda não começou. Assim, também é possível cancelar uma recorrência agendada antes do primeiro mês. Ocorrências futuras já registradas, como pagamentos antecipados, continuam visíveis e editáveis.
 
-### Receita recebida × despesa pendente
+### Receitas a receber × despesas a pagar
 
-Conforme a regra operacional do FinControl, **o registro de uma receita já representa recebimento**, mesmo que a competência seja futura; uma receita fixa projetada também aparece como **Recebido**, sem ação de baixa. No painel, o valor entra no indicador *Recebido* e não aumenta *Pendências*. Para despesas, o fluxo é **Pendente → Dar baixa → Quitado**, com possibilidade de reabrir. Em outras palavras, o indicador *Recebido* representa receitas cadastradas/projetadas, e não uma conferência bancária independente.
+Na v1.6, uma receita avulsa pode ser cadastrada como **A receber** ou **Recebido**, com data opcional de recebimento (padrão: data atual ao confirmar). Uma regra fixa, como salário, aparece **A receber** em cada competência até que o usuário clique em **Receber** ou escolha *Recebido* ao editar o lançamento. Apenas o mês confirmado é salvo, sem modificar os demais.
+
+O card de *Receitas previstas* soma todas as receitas cadastradas e projetadas; o indicador *Recebido* contabiliza somente as confirmadas. *Pendências do mês* considera tanto receitas a receber quanto despesas a pagar, e o saldo realizado considera apenas receitas recebidas e despesas quitadas. Os relatórios CSV distinguem **A receber / Recebido** para receitas e **Pendente / Quitado** para despesas.
+
+**Dados históricos preservados:** receitas já gravadas com status *Recebido* continuam recebidas, inclusive com suas datas originais. As receitas recorrentes que antes apareciam como recebidas automaticamente, mas **nunca foram gravadas como ocorrência**, passam a aparecer *A receber* até que sejam confirmadas. A migração 004 não apaga nem reclassifica registros.
 
 **Importante para quem já usou a versão anterior:** alterações feitas pelo antigo botão **Revisar** podem ter criado uma segunda regra, porque esse era o comportamento anterior do sistema. A atualização **não apaga nem une essas regras automaticamente**, evitando mudar o histórico financeiro sem sua confirmação. É possível encerrar a regra indesejada e depois avaliar a consolidação com cuidado. Se duas regras tiverem períodos diferentes, editar uma não altera a outra.
 
@@ -64,7 +68,7 @@ on conflict (id) do nothing;
 
 3. Faça login na aplicação com esse e-mail e senha. Os novos membros podem ser convidados no menu **Usuários e acesso**.
 
-### Atualizar uma instalação existente para v1.3
+### Histórico: atualizar uma instalação antiga para v1.3
 
 1. Faça um backup/exportação do banco de homologação antes de alterar o esquema.
 2. Se ainda não tiver aplicado a versão 1.2, no **Supabase → SQL Editor** execute `supabase/migrations/002_recurrence_edit_and_stop.sql`.
@@ -73,6 +77,8 @@ on conflict (id) do nothing;
 5. Teste: editar uma recorrência não cria outra linha; encerrá-la funciona mesmo com um mês só; receitas exibem *Recebido* sem botão de baixa e despesas mantêm a baixa manual.
 
 **Execute as migrações pendentes na ordem numérica antes de iniciar a v1.3** no banco existente. Não é necessário recriar seu administrador nem repetir a criação das tabelas.
+
+*Esta seção registra o comportamento da v1.3. Na versão atual (v1.6), a receita não é mais recebida automaticamente; após instalar as migrações antigas, execute também a 004.*
 
 > É possível promover manualmente outro administrador via SQL Editor, após verificar sua identidade. O painel não oferece promoção de cargo, justamente para evitar escalonamento acidental de permissões.
 
@@ -97,6 +103,23 @@ Esta atualização aprimora exclusivamente a interface e os gráficos: usa SVG s
 ### Atualizar da v1.4 para v1.5
 
 Adicionada paginação na tabela **Lançamentos deste mês**, na visão geral, e em **Lançamentos**, com seleção de 10/20/50 registros por página. Ao mudar o mês ou os filtros, a página volta à primeira; ao editar/excluir um lançamento, a página atual se ajusta à quantidade disponível. Todos os dados continuam carregados para o mês pelo mesmo endpoint, e **não é necessária nenhuma migração SQL**. Substitua os arquivos da aplicação no WSL/Vercel, reinicie e force a atualização do navegador com `Ctrl+F5`. Mantenha seu `.env` e dados Supabase. Se ainda não aplicou as migrações `002` e `003`, faça isso primeiro.
+
+### Atualizar da v1.5 para v1.6 — receitas com recebimento manual
+
+**Obrigatório para bancos Supabase já existentes:** antes de publicar o código v1.6 na Vercel, faça backup do banco e execute **`supabase/migrations/004_income_settlement_control.sql`** no **SQL Editor** do mesmo projeto Supabase usado pelo FinControl. O script é seguro para reexecução: remove apenas a restrição que obrigava todas as receitas a estarem recebidas, sem atualizar ou remover linhas existentes.
+
+Depois, atualize a pasta de código no seu repositório WSL/GitHub (preservando `.env`) e publique com:
+
+```bash
+git status
+git add .
+git commit -m "feat: controle de recebimento de receitas v1.6"
+git push origin main
+```
+
+Ao usar GitHub conectado à Vercel, o push da branch de produção dispara o deploy. Se o banco não receber a migração 004, **receitas pendentes não poderão ser salvas** por causa da antiga restrição SQL. Não reaplique a migração 003 após a 004: ela pertence ao comportamento antigo de recebimento automático.
+
+Para uma instalação Supabase completamente nova, use apenas o `supabase/schema.sql` atualizado, que já permite receitas pendentes. Se vier de versões anteriores, aplique as migrações pendentes na ordem e termine pela 004.
 
 ## 3. Desenvolvimento local (WSL/Linux)
 
@@ -133,6 +156,7 @@ node --check static/finance_viz.js
 node --check static/entry_pagination.js
 node tests/test_viz.cjs
 node tests/test_pagination.cjs
+node tests/test_income_ui.cjs
 node --check static/auth.js
 ```
 
@@ -146,10 +170,12 @@ Os testes locais verificam cálculos monetários, recorrências, exclusões mens
 4. Lançamento recorrente de dia 31 vence no último dia de fevereiro.
 5. Quitar outubro não altera novembro; editar uma regra atualiza suas projeções sem criar outra; a competência quitada continua com o valor salvo.
 6. Encerrar uma recorrência de um só mês e uma recorrência que começaria no futuro: ambas deixam de gerar novas previsões, sem apagar os lançamentos já persistidos.
-7. Receita avulsa e salário recorrente aparecem como *Recebido*, sem botão de baixa; despesa pendente continua permitindo *Dar baixa*.
-8. Testar diretamente as tabelas Supabase com JWT de usuário sem `app_users`: SELECT/INSERT/UPDATE devem falhar pelo RLS.
-9. Testar download CSV e recuperação de senha por e-mail.
-10. Conferir paginação na visão geral com mais de 7 lançamentos e na página Lançamentos com mais de 10; pesquisar, filtrar, mudar o mês e apagar um registro na última página sem deixar a lista em branco.
+7. Receita nova aparece como *A receber* e pode ser marcada *Recebido*, com data; desfazer o recebimento deve retornar para *A receber*.
+8. Salário recorrente confirmado em outubro permanece pendente em novembro; recebimentos já salvos antes da atualização mantêm seus status e datas.
+9. Despesa pendente continua permitindo *Dar baixa* e *Reabrir*; os indicadores separam recebimentos, pagamentos e pendências.
+10. Testar diretamente as tabelas Supabase com JWT de usuário sem `app_users`: SELECT/INSERT/UPDATE devem falhar pelo RLS.
+11. Testar download CSV e recuperação de senha por e-mail.
+12. Conferir paginação na visão geral com mais de 7 lançamentos e na página Lançamentos com mais de 10; pesquisar, filtrar, mudar o mês e apagar um registro na última página sem deixar a lista em branco.
 
 ## Segurança e cuidados operacionais
 

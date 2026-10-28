@@ -367,12 +367,6 @@ class EntryInput(AmountInput):
     def check_settlement(self):
         if self.competence.day != 1:
             raise ValueError("Competência deve ser o primeiro dia do mês")
-        if self.kind == "income":
-            # Revenues are recognized on entry; manual "dar baixa" applies
-            # exclusively to expense installments.
-            self.status = "settled"
-            self.settled_at = self.settled_at or self.due_date
-            return self
         if self.status == "settled" and not self.settled_at:
             self.settled_at = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
         if self.status == "pending":
@@ -645,7 +639,7 @@ async def csv_report(year: int, session: UserSession):
     buffer.write("\ufeff")
     writer = csv.writer(buffer, delimiter=";")
     writer.writerow(["Competência", "Vencimento", "Tipo", "Descrição", "Categoria",
-                     "Valor (R$)", "Situação", "Data de quitação", "Recorrente", "Observação"])
+                     "Valor (R$)", "Situação", "Data de pagamento/recebimento", "Recorrente", "Observação"])
     for number in range(1, 13):
         current = date(year, number, 1)
         rows = merge_month_entries(current,
@@ -658,8 +652,9 @@ async def csv_report(year: int, session: UserSession):
                 "Receita" if entry["kind"] == "income" else "Despesa", csv_safe(entry["description"]),
                 csv_safe(category_names.get(entry["category_id"], "")),
                 str(amount_decimal(entry["amount"])).replace(".", ","),
-                "Recebido" if entry["kind"] == "income" else
-                "Quitado" if entry["status"] == "settled" else "Pendente",
+                ("Recebido" if entry["kind"] == "income" else "Quitado")
+                if entry["status"] == "settled" else
+                ("A receber" if entry["kind"] == "income" else "Pendente"),
                 entry.get("settled_at") or "", "Sim" if entry.get("recurrence_id") else "Não",
                 csv_safe(entry.get("note") or ""),
             ])

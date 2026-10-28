@@ -105,7 +105,7 @@ def test_create_entry_requires_csrf_and_uses_member_permissions(client,monkeypat
     assert write.await_args.args[0] == "POST"
 
 
-def test_creating_income_auto_receives_even_if_client_sends_pending(client,monkeypatch):
+def test_creating_income_can_be_pending_or_received(client,monkeypatch):
     authorize(client,role="member")
     monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
     write = AsyncMock(return_value=[{"id":"saved"}])
@@ -114,18 +114,72 @@ def test_creating_income_auto_receives_even_if_client_sends_pending(client,monke
     response = client.post("/api/entries",json=salary,headers={"X-CSRF-Token":"secret"})
     assert response.status_code == 200
     payload = write.await_args.args[3]
-    assert payload["status"] == "settled"
-    assert payload["settled_at"] == "2026-10-10"
+    assert payload["status"] == "pending"
+    assert payload["settled_at"] is None
     assert payload["kind"] == "income"
+    received = dict(salary,status="settled",settled_at="2026-10-12")
+    response = client.post("/api/entries",json=received,headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.args[3]["status"] == "settled"
+    assert write.await_args.args[3]["settled_at"] == "2026-10-12"
 
 
-def test_skipping_income_occurrence_stays_pending_for_database_constraint():
+def test_skipping_income_occurrence_always_stays_pending():
     from app import OccurrenceInput
     salary = dict(ENTRY,kind="income",recurrence_id=RULE_ID,skipped=True)
     row = OccurrenceInput.model_validate(salary)
     assert row.skipped
     assert row.status == "pending"
     assert row.settled_at is None
+
+
+def test_receiving_recurring_income_persists_only_current_competence(client,monkeypatch):
+    authorize(client,role="member")
+    income_rule = dict(RULE,kind="income",category_id=CATEGORY["id"],
+                       starts_on="2026-10-01",ends_on=None)
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=income_rule))
+    write = AsyncMock(return_value=[{"id":"received-month"}])
+    monkeypatch.setattr(module,"rest_write",write)
+    payload = dict(ENTRY,kind="income",recurrence_id=RULE_ID,amount="2300.00",
+                   status="settled",settled_at="2026-10-20")
+    response = client.request("PUT","/api/occurrences",json=payload,
+                              headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.args[:2] == ("POST","entries")
+    assert write.await_args.args[3]["status"] == "settled"
+    assert write.await_args.args[3]["settled_at"] == "2026-10-20"
+    assert write.await_args.args[3]["competence"] == "2026-10-01"
+    assert write.await_args.args[4] == {"on_conflict":"recurrence_id,competence"}
+
+
+def test_reopening_received_income_clears_receipt_date(client,monkeypatch):
+    authorize(client,role="member")
+    previous = dict(ENTRY,id="00000000-0000-0000-0000-000000000008",
+                    kind="income",status="settled",settled_at="2026-10-20")
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=previous))
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    write = AsyncMock(return_value=[{"id":previous["id"]}])
+    monkeypatch.setattr(module,"rest_write",write)
+    data = dict(previous,status="pending",settled_at="2026-10-20")
+    data.pop("id")
+    response = client.request("PUT",f"/api/entries/{previous['id']}",json=data,
+                              headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.args[3]["status"] == "pending"
+    assert write.await_args.args[3]["settled_at"] is None
+
+
+def test_csv_report_distinguishes_pending_and_received_income(client,monkeypatch):
+    authorize(client)
+    rows = [dict(ENTRY,id="pending-income",kind="income",status="pending",settled_at=None,skipped=False),
+            dict(ENTRY,id="received-income",kind="income",status="settled",
+                 settled_at="2026-10-12",skipped=False)]
+    monkeypatch.setattr(module,"financial_year",AsyncMock(return_value=(rows,[],[CATEGORY])))
+    response = client.get("/api/report.csv?year=2026")
+    assert response.status_code == 200
+    assert "A receber" in response.text
+    assert "Recebido" in response.text
+    assert "Data de pagamento/recebimento" in response.text
 
 
 def test_admin_routes_forbidden_to_member(client):
