@@ -55,6 +55,17 @@ def recurrence_active(rule: dict, month: date) -> bool:
             and (stop is None or month < stop) and (archived is None or month < archived))
 
 
+def recurrence_amount_for_month(rule: dict, month: date) -> Decimal:
+    """Use the amount in effect for this month, retaining old projected totals."""
+    history = rule.get("amount_history") or []
+    value = amount_decimal(history[0]["amount"]) if history else amount_decimal(rule["amount"])
+    for change in history:
+        if date.fromisoformat(change["from"]) > month:
+            break
+        value = amount_decimal(change["amount"])
+    return value
+
+
 def income_received_amount(entry: dict) -> Decimal:
     """Use recorded partial receipts; retain full settlement for legacy income."""
     if entry["kind"] != "income":
@@ -108,7 +119,7 @@ def merge_month_entries(month: date, saved: list[dict], rules: list[dict],
             "description": rule["description"],
             "kind": rule["kind"],
             "category_id": rule["category_id"],
-            "amount": str(amount_decimal(rule["amount"])),
+            "amount": str(recurrence_amount_for_month(rule, month)),
             "competence": month.isoformat(),
             "due_date": due_date(month, int(rule["due_day"])).isoformat(),
             "status": "pending", "settled_at": None,
@@ -119,7 +130,7 @@ def merge_month_entries(month: date, saved: list[dict], rules: list[dict],
             "expense_person_a_amount": rule.get("expense_person_a_amount"),
             "skipped": False, "virtual": True,
             "received_amount": "0.00" if rule["kind"] == "income" else None,
-            "remaining_amount": str(amount_decimal(rule["amount"])) if rule["kind"] == "income" else None,
+            "remaining_amount": str(recurrence_amount_for_month(rule, month)) if rule["kind"] == "income" else None,
             "receipts": [],
         })
     merged.sort(key=lambda item: (item["due_date"], item["description"].lower(), str(item["id"])))
@@ -153,6 +164,9 @@ def summarize(entries: list[dict], categories: list[dict] | None = None) -> dict
         bucket[category] = bucket.get(category, zero) + amount
     results["balance"] = results["income"] - results["expense"]
     results["realized_balance"] = results["received"] - results["paid"]
+    # Cash already received, minus paid bills and still-open expenses. Do not
+    # include expected income here; it has not entered the household cash pool.
+    results["after_pending_bills"] = results["realized_balance"] - results["pending_expense"]
 
     names = {str(c["id"]): c["name"] for c in (categories or [])}
     colors = {str(c["id"]): c["color"] for c in (categories or [])}

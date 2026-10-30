@@ -451,6 +451,7 @@ class RevisionInput(AmountInput):
 
 class RecurrenceEditInput(AmountInput):
     due_day: int = Field(ge=1, le=31)
+    sync_custom_pending: bool = True
 
 
 class StopInput(BaseModel):
@@ -765,7 +766,7 @@ async def create_recurrence(data: RecurrenceInput, request: Request, session: Ad
 @app.patch("/api/recurrences/{recurrence_id}")
 async def edit_recurrence(recurrence_id: str, data: RecurrenceEditInput,
                           request: Request, session: AdminSession):
-    """Edit the existing rule without creating a second recurrence."""
+    """Edit in one DB transaction, updating unpaid months without changing history."""
     csrf_guard(request)
     rule = await rest_one("recurrences", session.token, recurrence_id)
     if data.kind != rule["kind"]:
@@ -779,10 +780,23 @@ async def edit_recurrence(recurrence_id: str, data: RecurrenceEditInput,
             raise HTTPException(422, "Esta recorrência já possui lançamentos salvos. Mantenha a categoria original.")
     await check_category(session.token, data.category_id, data.kind)
     await check_people(session.token, data)
-    payload = data.model_dump(mode="json")
-    payload["amount"] = str(data.amount)
-    saved = await rest_write("PATCH", "recurrences", session.token, payload,
-                             {"id": "eq." + valid_uuid(recurrence_id)})
+    response = await sb_call("POST", "/rest/v1/rpc/edit_recurrence_and_sync_pending",
+                             token=session.token, payload={
+                                 "p_id": valid_uuid(recurrence_id),
+                                 "p_description": data.description,
+                                 "p_category_id": data.category_id,
+                                 "p_amount": str(data.amount),
+                                 "p_due_day": data.due_day,
+                                 "p_note": data.note,
+                                 "p_income_person_id": data.income_person_id,
+                                 "p_expense_person_a_id": data.expense_person_a_id,
+                                 "p_expense_person_b_id": data.expense_person_b_id,
+                                 "p_expense_person_a_amount": (str(data.expense_person_a_amount)
+                                                               if data.expense_person_a_amount is not None else None),
+                                 "p_sync_custom_pending": data.sync_custom_pending and data.kind == "expense",
+                             })
+    assert_ok(response, "Não foi possível atualizar a recorrência. Confira se as migrações 007 e 008 foram aplicadas.")
+    saved = response.json()
     if not saved:
         raise HTTPException(404, "Recorrência não encontrada.")
     return saved[0]

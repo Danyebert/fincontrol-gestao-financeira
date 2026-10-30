@@ -9,6 +9,7 @@ function setupUI() {
   const element = selector => {
     if (!elements.has(selector)) elements.set(selector, {
       value:'', textContent:'', disabled:false,
+      reset(){},showModal(){},close(){},focus(){},
       classList:{toggle(){},add(){},remove(){}},
     });
     return elements.get(selector);
@@ -26,6 +27,26 @@ function setupUI() {
 const base = {id:'entry',description:'Salário',kind:'income',category_id:'salary',
   amount:'2300.00',competence:'2026-11-01',due_date:'2026-11-10',
   status:'pending',settled_at:null,skipped:false};
+
+test('dashboard cash flow distinguishes received, paid, unpaid bills and future income',()=>{
+  const {context,element}=setupUI();
+  let afterBillsIsNegative;
+  element('#kpi-after-bills').classList.toggle=(name,enabled)=>{
+    if(name==='negative') afterBillsIsNegative=enabled;
+  };
+  context.report={received:'4816.00',paid:'2859.37',realized_balance:'1956.63',
+    pending_expense:'2870.89',pending_income:'465.00',after_pending_bills:'-914.26'};
+  vm.runInContext('renderCashFlow(report)',context);
+  assert.match(element('#kpi-realized-balance').textContent,/1\.956,63/);
+  assert.match(element('#cash-received').textContent,/4\.816,00/);
+  assert.match(element('#cash-paid').textContent,/2\.859,37/);
+  assert.match(element('#kpi-to-pay').textContent,/2\.870,89/);
+  assert.match(element('#kpi-after-bills').textContent,/914,26/);
+  assert.match(element('#cash-to-receive').textContent,/465,00/);
+  assert.equal(afterBillsIsNegative,true);
+  const template=fs.readFileSync(path.join(__dirname,'../static/index.html'),'utf8');
+  assert.match(template,/Quanto sobrou e o que falta pagar/);
+});
 
 test('pending income displays A receber and a Receber action',()=>{
   const {context}=setupUI();
@@ -53,6 +74,27 @@ test('expense continues to use Dar baixa / Quitado',()=>{
   const html=vm.runInContext('entryRow(row)',context);
   assert.match(html,/>Quitado</);
   assert.match(html,/>Reabrir</);
+});
+
+test('settling a standalone entry never sends skipped to the strict PUT endpoint',()=>{
+  const {context}=setupUI();
+  context.entry={...base,kind:'expense',category_id:'home',skipped:false};
+  context.changes={status:'settled',settled_at:'2026-11-10',skipped:false};
+  const payload=vm.runInContext('asEntryPayload(entry,changes)',context);
+  assert.equal(payload.status,'settled');
+  assert.equal(payload.settled_at,'2026-11-10');
+  assert.equal(Object.hasOwn(payload,'skipped'),false);
+  assert.equal(Object.hasOwn(payload,'recurrence_id'),false);
+});
+
+test('a recurring occurrence still sends skipped for its dedicated endpoint',()=>{
+  const {context}=setupUI();
+  context.entry={...base,kind:'expense',category_id:'home',
+    recurrence_id:'00000000-0000-0000-0000-000000000079',skipped:false};
+  context.changes={status:'pending',settled_at:null,skipped:true};
+  const payload=vm.runInContext('asEntryPayload(entry,changes)',context);
+  assert.equal(payload.skipped,true);
+  assert.equal(payload.recurrence_id,context.entry.recurrence_id);
 });
 
 test('income form no longer forces settled and captures exact receipt date',()=>{
@@ -139,6 +181,53 @@ test('editing an old bill does not erase stored allocation metadata',()=>{
   const metadata=vm.runInContext('previousExpenseMetadata(legacy,"1460.00")',context);
   assert.equal(metadata.expense_person_a_amount,'730.00');
   assert.equal(metadata.expense_person_b_id,context.legacy.expense_person_b_id);
+});
+
+test('editing a fixed expense requests recalculation of customized pending months',()=>{
+  const {context,element}=setupUI();
+  vm.runInContext("state.editor={mode:'edit-recurrence',item:null}",context);
+  const values={
+    '#f-description':'Condomínio','#f-kind':'expense','#f-amount':'650.00',
+    '#f-category':'home','#f-note':'','#f-due-day':'10',
+  };
+  for (const [selector,value] of Object.entries(values)) element(selector).value=value;
+  element('#f-sync-custom-pending').checked=true;
+  assert.equal(vm.runInContext('formPayload().sync_custom_pending',context),true);
+  element('#f-sync-custom-pending').checked=false;
+  assert.equal(vm.runInContext('formPayload().sync_custom_pending',context),false);
+  const template=fs.readFileSync(path.join(__dirname,'../static/index.html'),'utf8');
+  assert.match(template,/id="f-sync-custom-pending"/);
+});
+
+test('recurring expenses show the month amount used by reports, not a different rule value',()=>{
+  const {context,element}=setupUI();
+  context.rule={id:'rule-1',kind:'expense',description:'Condomínio',category_id:'home',
+    amount:'650.00',due_day:10,starts_on:'2026-01-01',ends_on:null,stops_before:null,
+    amount_history:[{from:'2026-01-01',amount:'500.00'},{from:'2026-10-01',amount:'650.00'}]};
+  context.saved={id:'saved-1',recurrence_id:'rule-1',kind:'expense',amount:'550.00',
+    competence:'2026-11-01',status:'pending',skipped:false};
+  vm.runInContext("state.month='2026-11'; state.me={role:'admin'}; state.data={categories:[{id:'home',name:'Moradia',kind:'expense'}],people:[],recurrences:[rule],entries:[saved]}; renderRecurrences()",context);
+  const html=element('#recurrence-expense-table').innerHTML;
+  assert.match(html,/550,00/);
+  assert.match(html,/Valor da regra:.*650,00/);
+  assert.match(html,/data-action="extra-rule"/);
+});
+
+test('an extra recurring expense creates an independent one-off entry without changing the fixed rule',()=>{
+  const {context,element}=setupUI();
+  context.rule={id:'rule-1',kind:'expense',description:'Apartamento',category_id:'home',
+    amount:'1460.00',due_day:10,starts_on:'2026-01-01'};
+  vm.runInContext("state.month='2099-11'; state.me={role:'admin'}; openExtraExpense(rule)",context);
+  assert.equal(element('#f-description').value,'Extra: Apartamento');
+  assert.equal(element('#f-category').value,'home');
+  assert.equal(element('#f-amount').value,'');
+  element('#f-amount').value='150.00';
+  const payload=vm.runInContext('formPayload()',context);
+  assert.equal(payload.amount,'150.00');
+  assert.equal(payload.competence,'2099-11-01');
+  assert.equal(payload.kind,'expense');
+  assert.equal(payload.recurrence_id,undefined);
+  assert.equal(context.rule.amount,'1460.00');
 });
 
 test('partially received income shows its actual payment without doubling expected income',()=>{

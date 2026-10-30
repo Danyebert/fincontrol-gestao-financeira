@@ -3,7 +3,75 @@ from decimal import Decimal
 
 import pytest
 
-from finance_core import amount_decimal, due_date, merge_month_entries, month_start, recurrence_active, summarize, summarize_people
+from finance_core import (amount_decimal, due_date, merge_month_entries, month_start,
+                          recurrence_active, recurrence_amount_for_month, summarize, summarize_people)
+
+
+def test_edited_fixed_expense_updates_current_and_future_without_repricing_past():
+    rule = {
+        "id": "00000000-0000-0000-0000-000000000079", "description": "Condomínio",
+        "kind": "expense", "category_id": "home", "amount": "650.00",
+        "starts_on": "2026-01-01", "ends_on": None, "due_day": 10,
+        "amount_history": [
+            {"from": "2026-01-01", "amount": "500.00"},
+            {"from": "2026-10-01", "amount": "650.00"},
+        ],
+    }
+    earlier = merge_month_entries(date(2026, 9, 1), [], [rule])
+    october = merge_month_entries(date(2026, 10, 1), [], [rule])
+    november = merge_month_entries(date(2026, 11, 1), [], [rule])
+    assert recurrence_amount_for_month(rule, date(2026, 9, 1)) == 500
+    assert [summarize(rows)["expense"] for rows in (earlier, october, november)] == [
+        "500.00", "650.00", "650.00",
+    ]
+    extra = dict(rule, id="00000000-0000-0000-0000-000000000080",
+                 description="Energia", amount="180.00", amount_history=[])
+    october_with_extra = merge_month_entries(date(2026, 10, 1), [], [rule, extra])
+    assert summarize(october_with_extra)["expense"] == "830.00"
+    assert summarize(october_with_extra)["pending_expense"] == "830.00"
+
+
+def test_saved_paid_and_pending_months_override_the_rule_until_database_sync():
+    rule = {
+        "id": "00000000-0000-0000-0000-000000000079", "description": "Condomínio",
+        "kind": "expense", "category_id": "home", "amount": "650.00",
+        "starts_on": "2026-01-01", "ends_on": None, "due_day": 10,
+        "amount_history": [
+            {"from": "2026-01-01", "amount": "500.00"},
+            {"from": "2026-10-01", "amount": "650.00"},
+        ],
+    }
+    paid = {"id": "paid", "recurrence_id": rule["id"], "description": "Condomínio",
+            "kind": "expense", "category_id": "home", "amount": "500.00",
+            "competence": "2026-10-01", "due_date": "2026-10-10", "status": "settled"}
+    adjusted = dict(paid, id="adjusted", competence="2026-11-01", due_date="2026-11-10",
+                    amount="480.00", status="pending")
+    assert summarize(merge_month_entries(date(2026, 10, 1), [paid], [rule]))["expense"] == "500.00"
+    assert summarize(merge_month_entries(date(2026, 11, 1), [adjusted], [rule]))["expense"] == "480.00"
+
+
+def test_extra_expense_is_counted_once_alongside_a_paid_fixed_expense():
+    rule = {
+        "id": "00000000-0000-0000-0000-000000000079", "description": "Apartamento",
+        "kind": "expense", "category_id": "home", "amount": "1460.00",
+        "starts_on": "2026-01-01", "ends_on": None, "due_day": 10,
+    }
+    fixed_paid = {
+        "id": "paid", "recurrence_id": rule["id"], "description": "Apartamento",
+        "kind": "expense", "category_id": "home", "amount": "1460.00",
+        "competence": "2026-11-01", "due_date": "2026-11-10", "status": "settled",
+    }
+    extra = {
+        "id": "extra", "recurrence_id": None, "description": "Extra: Apartamento",
+        "kind": "expense", "category_id": "home", "amount": "150.00",
+        "competence": "2026-11-01", "due_date": "2026-11-15", "status": "pending",
+    }
+    rows = merge_month_entries(date(2026, 11, 1), [fixed_paid, extra], [rule])
+    total = summarize(rows)
+    assert len(rows) == 2
+    assert total["expense"] == "1610.00"
+    assert total["paid"] == "1460.00"
+    assert total["pending_expense"] == "150.00"
 
 
 PERSON_A = "00000000-0000-0000-0000-000000000031"
@@ -241,7 +309,37 @@ def test_summary_sums_cents_exactly_and_tracks_settlement():
     assert results["expense"] == "0.30"
     assert results["balance"] == "5000.20"
     assert results["realized_balance"] == "5000.30"
+    assert results["after_pending_bills"] == "5000.20"
     assert results["pending_count"] == 1
+
+
+def test_monthly_cash_flow_matches_received_minus_paid_and_pending_bills():
+    rows = [
+        {"kind": "income", "amount": "5281.00", "status": "pending", "received_amount": "4816.00",
+         "category_id": "income"},
+        {"kind": "expense", "amount": "2859.37", "status": "settled", "category_id": "home"},
+        {"kind": "expense", "amount": "2870.89", "status": "pending", "category_id": "home"},
+    ]
+    report = summarize(rows)
+    assert report["received"] == "4816.00"
+    assert report["paid"] == "2859.37"
+    assert report["realized_balance"] == "1956.63"
+    assert report["pending_expense"] == "2870.89"
+    assert report["pending_income"] == "465.00"
+    assert report["after_pending_bills"] == "-914.26"
+    assert report["balance"] == "-449.26"
+    assert Decimal(report["after_pending_bills"]) + Decimal(report["pending_income"]) == Decimal(report["balance"])
+
+
+def test_cash_flow_with_no_receipts_and_open_bills_is_negative():
+    rows = [
+        {"kind": "income", "amount": "1000.00", "status": "pending", "category_id": "income"},
+        {"kind": "expense", "amount": "400.00", "status": "pending", "category_id": "home"},
+    ]
+    report = summarize(rows)
+    assert report["realized_balance"] == "0.00"
+    assert report["pending_expense"] == "400.00"
+    assert report["after_pending_bills"] == "-400.00"
 
 
 def test_partial_freelance_receipts_count_once_in_couple_budget():

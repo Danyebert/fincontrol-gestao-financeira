@@ -56,10 +56,12 @@ async function loadDashboard() {
     if (state.reportYear === Number(state.month.slice(0,4))) state.report = data;
     updateProfile();
     renderAll();
+    return true;
   } catch (error) {
     if (requestId !== dashboardRequest) return;
     $('#error-details').textContent = error.message;
     $('#error-banner').classList.remove('hidden');
+    return false;
   } finally { if (requestId === dashboardRequest) $('#loading').classList.add('hidden'); }
 }
 
@@ -106,6 +108,7 @@ function renderDashboard() {
   $('#income-hint').textContent = `Recebido: ${money(report.received)}`;
   $('#expense-hint').textContent = `Pago: ${money(report.paid)}`;
   $('#pending-hint').textContent = `A receber: ${money(report.pending_income)} · A pagar: ${money(report.pending_expense)}`;
+  renderCashFlow(report);
   renderCouple(report);
   renderTrend(state.data.year);
   renderCategory(report.expenses_by_category || [], Number(report.expense));
@@ -114,6 +117,17 @@ function renderDashboard() {
     ? page.items.map(entryRow).join('')
     : `<tr><td class="empty-row" colspan="7">Nenhum lançamento para este mês. Comece pelo botão "Novo lançamento".</td></tr>`;
   renderEntryPagination('dashboard', page);
+}
+
+function renderCashFlow(report) {
+  $('#kpi-realized-balance').textContent = money(report.realized_balance);
+  $('#cash-received').textContent = money(report.received);
+  $('#cash-paid').textContent = money(report.paid);
+  $('#kpi-to-pay').textContent = money(report.pending_expense);
+  $('#kpi-after-bills').textContent = money(report.after_pending_bills);
+  $('#cash-to-receive').textContent = money(report.pending_income);
+  $('#kpi-realized-balance').classList.toggle('negative', Number(report.realized_balance) < 0);
+  $('#kpi-after-bills').classList.toggle('negative', Number(report.after_pending_bills) < 0);
 }
 
 function renderCouple(report) {
@@ -244,10 +258,18 @@ function renderRecurrences() {
     const ending = cancelled || archived || (item.ends_on && item.ends_on < selected) || (item.stops_before && item.stops_before <= selected);
     const scheduled = !ending && item.starts_on > selected;
     const label = archived ? 'Excluída' : archivedScheduled ? 'Exclusão agendada' : cancelled ? 'Cancelada' : ending ? 'Encerrada' : scheduled ? 'Programada' : 'Ativa';
-    const action = state.me.role === 'admin' ? `<button class="action-button" data-action="edit-rule" data-id="${safe(item.id)}">Editar</button>${!ending && !item.archived_from ? `<button class="action-button quiet" data-action="stop-rule" data-id="${safe(item.id)}">Encerrar</button><button class="action-button danger" data-action="archive-rule" data-id="${safe(item.id)}">Excluir</button>` : ''}` : '';
+    const extraAction = item.kind === 'expense' && !ending && !scheduled
+      ? `<button class="action-button" data-action="extra-rule" data-id="${safe(item.id)}">+ Gasto extra</button>` : '';
+    const adminActions = state.me.role === 'admin' ? `<button class="action-button" data-action="edit-rule" data-id="${safe(item.id)}">Editar</button>${!ending && !item.archived_from ? `<button class="action-button quiet" data-action="stop-rule" data-id="${safe(item.id)}">Encerrar</button><button class="action-button danger" data-action="archive-rule" data-id="${safe(item.id)}">Excluir</button>` : ''}` : '';
+    const action = extraAction + adminActions;
     const end = [item.ends_on, item.stops_before ? addMonths(item.stops_before.slice(0,7),-1)+'-01' : null, item.archived_from ? addMonths(item.archived_from.slice(0,7),-1)+'-01' : null].filter(Boolean).sort()[0];
     const window = cancelled ? 'Cancelada antes do início' : `${safe(item.starts_on.slice(0,7))} ${end?'→ '+safe(end.slice(0,7)):'→ contínua'}`;
-    return `<tr><td><span class="entry-name">${safe(item.description)}</span><span class="entry-note">${item.kind==='income'?'Receita fixa':'Despesa fixa'}</span></td><td>${categoryChip(item.category_id)}</td><td class="amount ${item.kind==='income'?'income-amount':''}">${money(item.amount)}</td><td class="allocation-cell">${attributionHtml(item)}</td><td>Dia ${item.due_day}</td><td><span class="recurrence-status ${ending?'ended':''}">${label}</span><span class="entry-note">${window}</span></td><td class="align-right"><div class="row-actions">${action}</div></td></tr>`;
+    const planned = recurringAmountInMonth(item, selected);
+    const occurrence = state.data.entries.find(entry => entry.recurrence_id === item.id && entry.competence === selected && !entry.skipped);
+    const monthlyAmount = occurrence ? Number(occurrence.amount) : planned;
+    const differenceNote = occurrence && Math.abs(monthlyAmount - planned) >= 0.01
+      ? `<span class="entry-note">Valor da regra: ${money(planned)} · ${occurrence.status === 'settled' ? 'mês quitado' : 'ajuste mensal'}</span>` : '';
+    return `<tr><td><span class="entry-name">${safe(item.description)}</span><span class="entry-note">${item.kind==='income'?'Receita fixa':'Despesa fixa'}</span></td><td>${categoryChip(item.category_id)}</td><td class="amount ${item.kind==='income'?'income-amount':''}">${money(monthlyAmount)}${differenceNote}</td><td class="allocation-cell">${attributionHtml(item)}</td><td>Dia ${item.due_day}</td><td><span class="recurrence-status ${ending?'ended':''}">${label}</span><span class="entry-note">${window}</span></td><td class="align-right"><div class="row-actions">${action}</div></td></tr>`;
   };
   for (const kind of ['income','expense']) {
     const selectedRows = rows.filter(item => item.kind === kind);
@@ -256,6 +278,16 @@ function renderRecurrences() {
       ? selectedRows.map(rowHtml).join('')
       : `<tr><td class="empty-row" colspan="7">Nenhuma ${kind === 'income' ? 'receita' : 'despesa'} fixa cadastrada para este ano.</td></tr>`;
   }
+}
+
+function recurringAmountInMonth(rule, selected) {
+  const history = rule.amount_history || [];
+  let amount = Number(history.length ? history[0].amount : rule.amount);
+  for (const change of history) {
+    if (change.from > selected) break;
+    amount = Number(change.amount);
+  }
+  return amount;
 }
 
 async function loadReportYear() {
@@ -306,6 +338,7 @@ function updatePersonFields(item=null) {
   const income = $('#f-kind').value === 'income';
   $('#f-income-person-fields').classList.toggle('hidden', !income);
   $('#f-shared-expense-note').classList.toggle('hidden', income);
+  $('#recurrence-sync-option').classList.toggle('hidden', income || state.editor?.mode !== 'edit-recurrence');
   const people = (state.data?.people || []).filter(person => person.active);
   populatePeopleSelect($('#f-income-person'), item?.income_person_id || (people.length === 1 ? people[0].id : null));
 }
@@ -353,12 +386,13 @@ function setFormMode(mode) {
   $('#editor-eyebrow').textContent = editingRule ? 'EDITAR REGRA EXISTENTE' : mode === 'revise' ? 'NOVA VERSÃO DA REGRA' : recurring ? 'PLANEJAMENTO MENSAL' : 'MOVIMENTAÇÃO FINANCEIRA';
   $('#editor-title').textContent = editingRule ? 'Editar recorrência' : mode === 'revise' ? 'Revisar recorrência' : recurring ? 'Nova recorrência' : 'Lançamento financeiro';
   $('#save-editor').textContent = editingRule ? 'Salvar alterações' : mode === 'revise' ? 'Criar nova regra' : 'Salvar';
-  $('#form-help').textContent = editingRule ? 'A edição altera esta mesma regra nos meses projetados, sem criar outra linha. Meses com lançamentos já salvos mantêm seus valores registrados; o período original não muda.' : mode === 'revise' ? 'A revisão vale a partir do mês escolhido. Meses anteriores mantêm a regra antiga.' : recurring ? 'Se escolher um dia que não exista no mês, será usado o último dia (ex.: dia 31 em fevereiro).' : 'Selecione A receber/Pendente enquanto não houver confirmação. Ao marcar Recebido/Quitado, informe a data; uma ocorrência recorrente altera apenas este mês.';
+  $('#form-help').textContent = editingRule ? 'Informe o valor TOTAL atualizado da conta fixa, não apenas o acréscimo. A alteração vale a partir do mês atual; meses anteriores e contas quitadas continuam preservados. Se o gasto adicional for pontual, use + Gasto extra na lista de despesas fixas.' : mode === 'revise' ? 'A revisão vale a partir do mês escolhido. Meses anteriores mantêm a regra antiga.' : recurring ? 'Se escolher um dia que não exista no mês, será usado o último dia (ex.: dia 31 em fevereiro).' : 'Selecione A receber/Pendente enquanto não houver confirmação. Ao marcar Recebido/Quitado, informe a data; uma ocorrência recorrente altera apenas este mês.';
 }
 
 function openEditor(mode='entry', item=null) {
   state.editor = {mode,item};
   $('#editor-form').reset();
+  $('#f-sync-custom-pending').checked = true;
   $('#form-alert').classList.add('hidden');
   setFormMode(mode);
   const recurringSaved = mode === 'entry' && item && !!item.recurrence_id;
@@ -384,6 +418,12 @@ function openEditor(mode='entry', item=null) {
   updateSettlementFields();
   if (recordedReceipts) $('#f-settled-at').disabled = true;
   if (recordedReceipts) $('#form-help').textContent = 'Esta receita possui recebimentos registrados. O status é automático; use Recebimentos para registrar ou estornar parcelas. Se alterar o valor total, ele não pode ficar abaixo do já recebido.';
+  if (mode === 'edit-recurrence') {
+    const selected = state.data?.entries.find(entry => entry.recurrence_id === item.id && entry.competence === `${state.month}-01` && !entry.virtual && !entry.skipped);
+    if (selected?.status === 'settled' && selected.kind === 'expense') {
+      $('#form-help').textContent += ' Atenção: o lançamento exibido neste mês já está quitado; ele não será alterado pela edição da regra.';
+    }
+  }
   $('#f-due-day').value = item?.due_day || 10;
   $('#f-starts-on').value = mode === 'revise'
     ? [state.month, addMonths(item.starts_on.slice(0,7),1)].sort().reverse()[0]
@@ -394,6 +434,23 @@ function openEditor(mode='entry', item=null) {
   }
   showModal($('#editor'));
   $('#f-description').focus();
+}
+
+function openExtraExpense(rule) {
+  if (state.month < monthValue(new Date())) {
+    toast('O histórico de meses anteriores deve permanecer preservado. Escolha o mês atual ou um futuro.', true);
+    return;
+  }
+  openEditor('entry');
+  $('#f-kind').value = 'expense';
+  updateCategorySelect(rule.category_id);
+  updatePersonFields();
+  $('#f-description').value = `Extra: ${rule.description}`.slice(0,160);
+  $('#f-note').value = `Acréscimo pontual da despesa fixa ${rule.description}`.slice(0,1000);
+  $('#f-amount').value = '';
+  $('#f-due-date').value = state.month === monthValue(new Date()) ? localToday() : `${state.month}-01`;
+  $('#form-help').textContent = 'Informe somente o valor EXTRA deste mês. Ele será somado como uma despesa separada, sem mudar a regra fixa nem os pagamentos já quitados.';
+  $('#f-amount').focus();
 }
 
 function formPayload() {
@@ -415,7 +472,8 @@ function formPayload() {
     Object.assign(assignment, previousExpenseMetadata(state.editor.item, shared.amount));
   }
   Object.assign(shared, assignment);
-  if (mode === 'edit-recurrence') return {...shared, due_day:Number($('#f-due-day').value)};
+  if (mode === 'edit-recurrence') return {...shared, due_day:Number($('#f-due-day').value),
+    sync_custom_pending:shared.kind === 'expense' && $('#f-sync-custom-pending').checked};
   if (mode === 'recurrence') return {...shared, due_day:Number($('#f-due-day').value), starts_on:$('#f-starts-on').value+'-01', ends_on:$('#f-ends-on').value ? $('#f-ends-on').value+'-01' : null};
   if (mode === 'revise') return {...shared, due_day:Number($('#f-due-day').value), month:$('#f-starts-on').value+'-01'};
   const status = $('#f-status').value;
@@ -440,8 +498,28 @@ async function submitEditor(event) {
     else if (item?.id) await api(`/api/entries/${encodeURIComponent(item.id)}`,'PUT',payload);
     else await api('/api/entries','POST',payload);
     closeModal();
-    toast('Informações salvas com sucesso.');
-    await loadDashboard();
+    const refreshed = await loadDashboard();
+    if (!refreshed) {
+      toast('Alteração salva, mas não foi possível atualizar o painel. Use Tentar novamente.', true);
+      return;
+    }
+    if (mode === 'edit-recurrence' && item.kind === 'expense') {
+      const monthEntry = state.data?.entries?.find(entry => entry.recurrence_id === item.id && !entry.skipped);
+      if (state.month < monthValue(new Date())) {
+        toast('Regra atualizada. O mês exibido é anterior à alteração e mantém seu histórico.');
+      } else if (monthEntry && Number(monthEntry.amount).toFixed(2) !== Number(payload.amount).toFixed(2)) {
+        const reason = monthEntry.status === 'settled'
+          ? 'Este mês já está quitado. Para um acréscimo pontual, use + Gasto extra na despesa fixa.'
+          : payload.sync_custom_pending
+            ? 'O lançamento deste mês não foi sincronizado. Confira a competência e as alterações.'
+            : 'O lançamento possui um ajuste mensal próprio que foi preservado.';
+        toast(`Regra atualizada. ${reason}`, true);
+      } else {
+        toast('Despesa fixa atualizada e valor do mês recalculado.');
+      }
+    } else {
+      toast('Informações salvas com sucesso.');
+    }
   } catch(error) { formError(error); }
   finally {state.busy=false; $('#save-editor').disabled=false;}
 }
@@ -456,7 +534,15 @@ function asEntryPayload(item, overrides={}) {
     expense_person_b_id:item.expense_person_b_id || null,
     expense_person_a_amount:item.expense_person_a_amount ?? null, ...overrides,
   };
-  if (item.recurrence_id) {body.recurrence_id=item.recurrence_id;body.skipped=Boolean(overrides.skipped ?? item.skipped);}
+  if (item.recurrence_id) {
+    body.recurrence_id = item.recurrence_id;
+    body.skipped = Boolean(overrides.skipped ?? item.skipped);
+  } else {
+    // EntryInput forbids extra fields. Only the occurrences endpoint accepts
+    // `skipped`; action buttons may include it in their generic overrides.
+    delete body.skipped;
+    delete body.recurrence_id;
+  }
   return body;
 }
 
@@ -649,6 +735,11 @@ async function handleAction(event) {
   const {action,id} = target.dataset;
   if (['edit','settle','unsettle','restore','archive','receipts'].includes(action)) return actionEntry(action,id);
   if (action === 'void-receipt') return voidReceipt(id);
+  if (action === 'extra-rule') {
+    const rule = state.data.recurrences.find(row => row.id === id);
+    if (rule?.kind === 'expense') openExtraExpense(rule);
+    return;
+  }
   if (action === 'archive-rule') {
     const rule = state.data.recurrences.find(row => row.id === id);
     if (rule && state.me?.role === 'admin') openArchiveDialog(rule,true);

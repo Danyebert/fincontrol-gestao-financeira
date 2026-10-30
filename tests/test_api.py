@@ -260,6 +260,25 @@ def test_rejects_unapproved_financial_person(client,monkeypatch):
     assert write.await_count == 0
 
 
+def test_updating_single_entry_requires_no_skipped_field(client,monkeypatch):
+    authorize(client,role="member")
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(ENTRY,id=RULE_ID,recurrence_id=None)))
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    monkeypatch.setattr(module,"active_receipt_info",AsyncMock(return_value=(module.Decimal("0.00"),None)))
+    write=AsyncMock(return_value=[dict(ENTRY,id=RULE_ID,status="settled")])
+    monkeypatch.setattr(module,"rest_write",write)
+    headers={"X-CSRF-Token":"secret"}
+    payload=dict(ENTRY,status="settled",settled_at="2026-10-10")
+    wrong=client.request("PUT",f"/api/entries/{RULE_ID}",json=dict(payload,skipped=False),headers=headers)
+    assert wrong.status_code == 422
+    assert wrong.json()["detail"][0]["type"] == "extra_forbidden"
+    assert write.await_count == 0
+    corrected=client.request("PUT",f"/api/entries/{RULE_ID}",json=payload,headers=headers)
+    assert corrected.status_code == 200
+    assert write.await_count == 1
+    assert "skipped" not in write.await_args.args[3]
+
+
 def test_people_directory_is_private_and_admin_controls_names(client,monkeypatch):
     assert client.get("/api/people").status_code == 401
     authorize(client,role="member")
@@ -287,23 +306,54 @@ def test_admin_routes_forbidden_to_member(client):
     assert client.post("/api/recurrences",json={},headers={"X-CSRF-Token":"secret"}).status_code == 403
 
 
-def test_edit_recurrence_patches_existing_id_and_does_not_create_new_row(client,monkeypatch):
+def test_edit_recurrence_uses_atomic_rpc_and_does_not_create_new_row(client,monkeypatch):
     authorize(client)
     monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(RULE)))
     monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
-    write = AsyncMock(return_value=[dict(RULE,amount="2300.00")])
-    monkeypatch.setattr(module,"rest_write",write)
+    write = AsyncMock(return_value=httpx.Response(200,json=[dict(RULE,amount="2300.00")]))
+    monkeypatch.setattr(module,"sb_call",write)
     response = client.request("PATCH",f"/api/recurrences/{RULE_ID}",json={
         "description":"Salário", "kind":"expense", "amount":"2300.00",
         "category_id":CATEGORY["id"], "due_day":10, "note":""},
         headers={"X-CSRF-Token":"secret"})
     assert response.status_code == 200
     assert write.await_count == 1
-    assert write.await_args.args[:2] == ("PATCH", "recurrences")
-    assert write.await_args.args[3]["amount"] == "2300.00"
-    assert "starts_on" not in write.await_args.args[3]
-    assert write.await_args.args[2] == "test-access"
-    assert write.await_args.args[4] == {"id":"eq."+RULE_ID}
+    assert write.await_args.args[:2] == ("POST", "/rest/v1/rpc/edit_recurrence_and_sync_pending")
+    assert write.await_args.kwargs["payload"]["p_amount"] == "2300.00"
+    assert write.await_args.kwargs["payload"]["p_sync_custom_pending"] is True
+    assert write.await_args.kwargs["payload"]["p_id"] == RULE_ID
+    assert write.await_args.kwargs["token"] == "test-access"
+    assert "p_starts_on" not in write.await_args.kwargs["payload"]
+
+
+def test_edit_recurrence_can_preserve_monthly_customizations(client,monkeypatch):
+    authorize(client)
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(RULE)))
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    write = AsyncMock(return_value=httpx.Response(200,json=[dict(RULE,amount="650.00")]))
+    monkeypatch.setattr(module,"sb_call",write)
+    response = client.request("PATCH",f"/api/recurrences/{RULE_ID}",json={
+        "description":"Aluguel", "kind":"expense", "amount":"650.00",
+        "category_id":CATEGORY["id"], "due_day":10,
+        "sync_custom_pending":False,
+    },headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.kwargs["payload"]["p_sync_custom_pending"] is False
+
+
+def test_edit_income_never_bulk_rewrites_recorded_income(client,monkeypatch):
+    authorize(client)
+    monkeypatch.setattr(module,"rest_one",AsyncMock(return_value=dict(RULE,kind="income")))
+    monkeypatch.setattr(module,"check_category",AsyncMock(return_value=None))
+    write = AsyncMock(return_value=httpx.Response(200,json=[dict(RULE,kind="income")]))
+    monkeypatch.setattr(module,"sb_call",write)
+    response = client.request("PATCH",f"/api/recurrences/{RULE_ID}",json={
+        "description":"Salário", "kind":"income", "amount":"3000.00",
+        "category_id":CATEGORY["id"], "due_day":10,
+        "sync_custom_pending":True,
+    },headers={"X-CSRF-Token":"secret"})
+    assert response.status_code == 200
+    assert write.await_args.kwargs["payload"]["p_sync_custom_pending"] is False
 
 
 def test_edit_recurrence_cannot_change_kind_or_category_with_saved_months(client,monkeypatch):
