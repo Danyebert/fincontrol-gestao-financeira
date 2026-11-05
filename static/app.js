@@ -91,9 +91,15 @@ function navigate(view) {
   state.view = view;
   $$('.view').forEach(item => item.classList.toggle('active-view', item.id === `view-${view}`));
   $$('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.view === view));
+  $$('.mobile-nav-item').forEach(item => {
+    const current = item.dataset.view === view;
+    item.classList.toggle('active', current);
+    if (current) item.setAttribute('aria-current','page'); else item.removeAttribute('aria-current');
+  });
   $('#crumb-label').textContent = viewTitles[view];
   $('#sidebar').classList.remove('open');
   $('#sidebar-overlay').classList.remove('active');
+  $('#mobile-menu').setAttribute('aria-expanded','false');
   if (view === 'users') loadUsers();
   if (view === 'reports') loadReportYear();
   window.scrollTo({top: 0, behavior:'smooth'});
@@ -101,6 +107,7 @@ function navigate(view) {
 
 function renderDashboard() {
   const report = state.data.summary;
+  renderPocket(report);
   $('#kpi-income').textContent = money(report.income);
   $('#kpi-expense').textContent = money(report.expense);
   $('#kpi-balance').textContent = money(report.balance);
@@ -116,7 +123,29 @@ function renderDashboard() {
   $('#dashboard-entries').innerHTML = page.total
     ? page.items.map(entryRow).join('')
     : `<tr><td class="empty-row" colspan="7">Nenhum lançamento para este mês. Comece pelo botão "Novo lançamento".</td></tr>`;
+  $('#mobile-dashboard-entries').innerHTML = page.total
+    ? page.items.map(entryCard).join('')
+    : '<p class="mobile-empty">Nenhum lançamento neste mês.</p>';
   renderEntryPagination('dashboard', page);
+}
+
+function renderPocket(report) {
+  $('#pocket-balance').textContent = money(report.realized_balance);
+  $('#pocket-received').textContent = money(report.received);
+  $('#pocket-paid').textContent = money(report.paid);
+  $('#pocket-to-pay').textContent = money(report.pending_expense);
+  $('#pocket-to-receive').textContent = money(report.pending_income);
+  $('#pocket-after-bills').textContent = money(report.after_pending_bills);
+  $('#pocket-balance').classList.toggle('negative', Number(report.realized_balance) < 0);
+  $('#pocket-after-bills').classList.toggle('negative', Number(report.after_pending_bills) < 0);
+  const upcoming = (state.data.entries || []).filter(item => item.kind === 'expense'
+    && item.status === 'pending' && !item.skipped && !item.archived)
+    .sort((a,b) => String(a.due_date).localeCompare(String(b.due_date))).slice(0,3);
+  $('#pocket-upcoming-list').innerHTML = upcoming.length ? upcoming.map(item => `
+    <article class="pocket-upcoming-item"><div class="pocket-upcoming-icon" aria-hidden="true">⌂</div>
+      <div class="pocket-upcoming-info"><strong>${safe(item.description)}</strong><small>Vence ${formatDate(item.due_date)} · ${safe(categoryName(item.category_id))}</small></div>
+      <div class="pocket-upcoming-end"><strong>${money(item.amount)}</strong><button type="button" data-action="settle" data-id="${safe(item.id)}">Dar baixa</button></div>
+    </article>`).join('') : '<p class="mobile-empty">Nenhuma despesa pendente neste mês. Tudo em dia!</p>';
 }
 
 function renderCashFlow(report) {
@@ -184,6 +213,10 @@ function statusTag(entry) {
 function entryRow(entry) {
   const identifier = safe(entry.id);
   const recurring = entry.recurrence_id ? `<span class="entry-note">↻ Recorrente</span>` : '';
+  return `<tr><td><span class="entry-name">${safe(entry.description)}</span>${recurring}</td><td>${categoryChip(entry.category_id)}</td><td>${formatDate(entry.due_date)}</td><td class="amount ${entry.kind==='income'?'income-amount':''}">${entry.kind==='income'?'+':'−'} ${money(entry.amount)}</td><td class="allocation-cell">${attributionHtml(entry)}</td><td>${statusTag(entry)}</td><td class="align-right"><div class="row-actions">${entryActions(entry,identifier)}</div></td></tr>`;
+}
+
+function entryActions(entry, identifier=safe(entry.id)) {
   const action = entry.archived ? '<span class="entry-note">Histórico preservado</span>'
     : entry.skipped ? `<button class="action-button" data-action="restore" data-id="${identifier}">Restaurar</button>`
     : entry.kind === 'income'
@@ -192,7 +225,17 @@ function entryRow(entry) {
         ? `<button class="action-button" data-action="settle" data-id="${identifier}">Dar baixa</button>`
         : `<button class="action-button quiet" data-action="unsettle" data-id="${identifier}">Reabrir</button>`;
   const management = entry.archived ? '' : `<button class="action-button quiet" data-action="edit" data-id="${identifier}">Editar</button><button class="action-button danger" data-action="archive" data-id="${identifier}" aria-label="Excluir sem apagar histórico">Excluir</button>`;
-  return `<tr><td><span class="entry-name">${safe(entry.description)}</span>${recurring}</td><td>${categoryChip(entry.category_id)}</td><td>${formatDate(entry.due_date)}</td><td class="amount ${entry.kind==='income'?'income-amount':''}">${entry.kind==='income'?'+':'−'} ${money(entry.amount)}</td><td class="allocation-cell">${attributionHtml(entry)}</td><td>${statusTag(entry)}</td><td class="align-right"><div class="row-actions">${action}${management}</div></td></tr>`;
+  return action+management;
+}
+
+function entryCard(entry) {
+  return `<article class="mobile-entry-card ${entry.kind==='income'?'mobile-income':'mobile-expense'}">
+    <div class="mobile-entry-main"><div class="mobile-entry-symbol" aria-hidden="true">${entry.kind==='income'?'↙':'↗'}</div>
+      <div class="mobile-entry-description"><strong>${safe(entry.description)}</strong><small>${safe(categoryName(entry.category_id))} · ${formatDate(entry.due_date)}${entry.recurrence_id?' · Recorrente':''}</small></div>
+      <strong class="mobile-entry-amount">${entry.kind==='income'?'+':'−'} ${money(entry.amount)}</strong></div>
+    <div class="mobile-entry-meta">${statusTag(entry)}${attributionHtml(entry)}</div>
+    <div class="mobile-entry-actions">${entryActions(entry)}</div>
+  </article>`;
 }
 
 function renderEntryPagination(table, page) {
@@ -242,6 +285,9 @@ function renderEntries() {
   $('#all-entries').innerHTML = page.total
     ? page.items.map(entryRow).join('')
     : `<tr><td class="empty-row" colspan="7">Não encontramos lançamentos com estes filtros.</td></tr>`;
+  $('#mobile-all-entries').innerHTML = page.total
+    ? page.items.map(entryCard).join('')
+    : '<p class="mobile-empty">Nenhum lançamento com estes filtros.</p>';
   renderEntryPagination('entries', page);
 }
 
@@ -451,6 +497,29 @@ function openExtraExpense(rule) {
   $('#f-due-date').value = state.month === monthValue(new Date()) ? localToday() : `${state.month}-01`;
   $('#form-help').textContent = 'Informe somente o valor EXTRA deste mês. Ele será somado como uma despesa separada, sem mudar a regra fixa nem os pagamentos já quitados.';
   $('#f-amount').focus();
+}
+
+function openMobileQuickEntry(kind) {
+  if (!state.data) { toast('Aguarde o carregamento dos lançamentos.', true); return; }
+  openEditor('entry');
+  $('#f-kind').value = kind;
+  updateCategorySelect();
+  updatePersonFields();
+  updateSettlementFields();
+  $('#f-description').focus();
+}
+
+function openMobileReceiptPicker() {
+  if (!state.data) { toast('Aguarde o carregamento das receitas.', true); return; }
+  const pending = (state.data.entries || []).filter(item => item.kind === 'income'
+    && !item.skipped && !item.archived && Number(item.remaining_amount ?? Number(item.amount)-receivedValue(item)) > 0);
+  $('#mobile-receipt-options').innerHTML = pending.length
+    ? pending.map(item => `<button type="button" class="mobile-receipt-choice" data-quick-receipt-id="${safe(item.id)}">
+        <span><strong>${safe(item.description)}</strong><small>${safe(personName(item.income_person_id))} · ${formatDate(item.due_date)}</small></span>
+        <span class="mobile-receipt-remaining">${money(item.remaining_amount ?? Number(item.amount)-receivedValue(item))}<small>A receber</small></span>
+      </button>`).join('')
+    : '<p class="mobile-empty">Nenhuma receita pendente neste mês. Cadastre uma nova receita para registrar o recebimento.</p>';
+  showModal($('#mobile-receipt-picker'));
 }
 
 function formPayload() {
@@ -787,6 +856,31 @@ async function exportCSV() {
 
 function installEvents() {
   document.addEventListener('click', event => {
+    const quickReceipt = event.target.closest('[data-quick-receipt-id]');
+    if (quickReceipt) {
+      const entry = (state.data?.entries || []).find(item => item.id === quickReceipt.dataset.quickReceiptId);
+      $('#mobile-receipt-picker').close();
+      if (entry) openReceiptDialog(entry);
+      return;
+    }
+    const quickAction = event.target.closest('[data-mobile-quick]');
+    if (quickAction) {
+      const choice = quickAction.dataset.mobileQuick;
+      if (choice === 'income' || choice === 'expense') openMobileQuickEntry(choice);
+      else if (choice === 'partial') openMobileReceiptPicker();
+      return;
+    }
+    const pocketExpenses = event.target.closest('[data-pocket-show="expenses"]');
+    if (pocketExpenses) {
+      $('#entry-search').value = '';
+      $('#filter-kind').value = 'expense';
+      $('#filter-status').value = 'pending';
+      $('#filter-person').value = 'all';
+      state.pages.entries = 1;
+      renderEntries();
+      navigate('entries');
+      return;
+    }
     const pageButton = event.target.closest('[data-page-table]');
     if (pageButton && !pageButton.disabled) {
       const table = pageButton.dataset.pageTable;
@@ -870,8 +964,10 @@ function installEvents() {
   $('#logout').addEventListener('click',async()=>{
     try{await api('/api/auth/logout','POST',{});window.location.href='/login';}catch(error){toast(error.message,true);}
   });
-  $('#mobile-menu').addEventListener('click',()=>{$('#sidebar').classList.add('open');$('#sidebar-overlay').classList.add('active');});
-  $('#sidebar-overlay').addEventListener('click',()=>{$('#sidebar').classList.remove('open');$('#sidebar-overlay').classList.remove('active');});
+  $('#close-mobile-receipt-picker').addEventListener('click',()=>$('#mobile-receipt-picker').close());
+  $('#cancel-mobile-receipt-picker').addEventListener('click',()=>$('#mobile-receipt-picker').close());
+  $('#mobile-menu').addEventListener('click',()=>{$('#sidebar').classList.add('open');$('#sidebar-overlay').classList.add('active');$('#mobile-menu').setAttribute('aria-expanded','true');});
+  $('#sidebar-overlay').addEventListener('click',()=>{$('#sidebar').classList.remove('open');$('#sidebar-overlay').classList.remove('active');$('#mobile-menu').setAttribute('aria-expanded','false');});
   $('#today-date').textContent=new Intl.DateTimeFormat('pt-BR',{day:'numeric',month:'long',year:'numeric'}).format(now);
 }
 
